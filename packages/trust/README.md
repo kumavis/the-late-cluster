@@ -23,6 +23,10 @@ by side, with what the scraper's digest found for the same window.
 
 ## Run it
 
+Needs Rust 1.90 or newer (`rust-version` in `Cargo.toml`): the store that `repo-stream` spills large
+repos to requires it. With rustup, `rustup toolchain install 1.97.0` adds one without changing the
+default, and `RUSTUP_TOOLCHAIN=1.97.0` in front of a command uses it.
+
 From the repo root (`npm run trust -- …` is `cargo run --release` on the `trust` binary):
 
 ```sh

@@ -2,6 +2,7 @@
 name = "trust-cli"
 description = "Fetch atproto repos into an event log, and solve monthly EigenTrust from it"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 version.workspace = true
