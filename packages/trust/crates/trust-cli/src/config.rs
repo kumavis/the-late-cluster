@@ -141,6 +141,10 @@ pub struct RankFeatured {
     pub recovery: f64,
     /// Only appearances in these roles count ("spoke", "shown"); null counts every role.
     pub roles: Option<Vec<String>>,
+    /// Whether an aired episode that featured nobody (no counted appearance in the tracker)
+    /// counts when k, the aired episodes since an appearance, is worked out. True keeps the
+    /// rule as it was; `trust rank --skip-empty-episodes` sets it false for one run.
+    pub count_empty_episodes: bool,
 }
 
 impl Default for RankFeatured {
@@ -152,6 +156,7 @@ impl Default for RankFeatured {
             last_factor: 0.5,
             recovery: 0.5,
             roles: None,
+            count_empty_episodes: true,
         }
     }
 }
@@ -399,6 +404,7 @@ mod tests {
         let f = &c.rank.featured;
         assert!(f.enabled, "dampening featured authors is on by the owner's request");
         assert_eq!((f.last_factor, f.recovery, f.roles.clone()), (0.5, 0.5, None));
+        assert!(f.count_empty_episodes, "an episode that featured nobody still counts, by default");
         assert!(c.featured_path().ends_with("docs/ledger/featured.json") && c.featured_path().exists());
         assert!(c.episodes_path().unwrap().ends_with("episodes"));
         assert_eq!(c.restart_override, None);

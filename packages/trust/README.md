@@ -16,7 +16,8 @@ researchers a short ranked list of both, as lanes, in place of every skeleton.
   from the seeds, and ranks posts.
 - Node, builtins only: `bin/compare.mjs` (`npm run trust:compare`), the side-by-side;
   `bin/seeds.mjs`, the seeds' DIDs from the scraper's output; `bin/lanes.mjs` (`npm run
-  trust:lanes`), the trust and outside lanes for researchers; `bin/size.mjs` (`npm run
+  trust:lanes`), the trust and outside lanes for researchers, for a window beside its digest or,
+  with no digest, month by month over a year (`lib/year.mjs`); `bin/size.mjs` (`npm run
   trust:size`), what each lane costs to read. Their tests (`test/*.test.mjs`) run in the root
   `npm test` with nothing installed and never call cargo or the network.
 - Read-only and unauthenticated: a GET for each DID document and each repo, nothing else; and,
@@ -24,7 +25,8 @@ researchers a short ranked list of both, as lanes, in place of every skeleton.
   through the scraper's client.
 - Deterministic: the same log, seeds and config give bit-identical trust on any number of
   threads.
-- Everything it writes goes to `data/trust/<label>/`, under the gitignored `/data/`. Follow,
+- Everything it writes goes to `data/trust/<label>/` (and the year look back to the `--out` it is
+  given, `data/year/<label>/`), under the gitignored `/data/`. Follow,
   like and interaction relationships are computed with and never committed.
 
 ## Run it
@@ -50,6 +52,7 @@ npm run trust -- rank --dir data/trust/pilot --seeds seeds.txt --since 2026-11-2
 npm run trust:lanes -- --digest data/ranges/<label> --rank data/trust/pilot/rank/<label> --dry-run
 npm run trust:lanes -- --digest data/ranges/<label> --rank data/trust/pilot/rank/<label>
 npm run trust:size -- --digest data/ranges/<label>                 # what each lane costs to read
+npm run trust:lanes -- --rank data/trust/year/rank/all-months --out data/year/2026 --dry-run   # the year look back
 
 cd packages/trust && cargo test                                    # every test, no network
 cargo run --release -p eigentrust --example bench                  # the solver benchmark
@@ -247,6 +250,12 @@ member or seed; `outsideDigest: true` on every skeleton made here. Both lanes ta
 first, so a tight budget cuts the bottom of each; requests are kept back for the profile checks
 (one per 25 accounts, guessing four new accounts a thread).
 
+Each `.md` ends with a footer that gives every reason in `counts.refused` with the JSON's own
+number (an earlier version folded `excluded` into "for consent"). When `trust rank` ran with the
+featured dampening, the rule says the factors actually in force, from `rank.json`'s `byFactor`
+("times 0.5 for the guests of the latest aired episode (2 accounts), times 0.75 for those of the
+episode before (1 account)"), never a default.
+
 **Not listed, only counted** (`counts.refused`): `excluded` (the author is on the opt-out list,
 asked the show to be left out in this digest's window, or carries `!no-unauthenticated`, read
 fresh), `consent` (the root post is withheld or dropped by the consent or label rules, or its
@@ -291,7 +300,143 @@ else `skeletons/<id>.json`, else `trust/<id>.json`), and **an estimate** of toke
 the `.md` plus the skeletons. Then totals for the current lanes and the trust lanes (`trust`,
 `outside`), each skeleton counted once per group, and the whole `skeletons/` folder (and `trust/`).
 That is how the saving shows as a number: what a researcher of the trust lanes reads, against the
-current lanes and against every skeleton.
+current lanes and against every skeleton. Given a year look back folder (one with
+`lanes/year.json`), it reports per month (both lanes' `.md` files and the skeletons they point at)
+and for the year (each skeleton once, plus `year.md`), from the files on disk.
+
+## The year look back
+
+The owner's real target (December 2026): a look back over a whole year for a year-end episode.
+No digest exists for a year, and scraping one (about 40,000 requests, 1.5M posts) is exactly what
+this avoids. `trust rank --all-months` already ranks every month from the trust log alone; the
+year mode of `trust:lanes` turns that into a short list per month, fetching only the threads it
+lists. **These lanes are not part of the pipeline**: nothing in the writers' room reads them until
+the owner says so.
+
+On a machine that can reach Bluesky, from the repo root, in order:
+
+```sh
+# 1. Seeds and the cluster, from a recent scrape (or npm run scrape -- --membership-only).
+node packages/trust/bin/seeds.mjs --from data/weeks/<week> --out data/trust/year/seeds.txt
+
+# 2. Fetch and crawl with a long --since: the year plus the 90-day trust window before it
+#    (time.windowDays). 455d is fetch.lookbackDays, the default. Resumable: run it again.
+npm run trust -- crawl --dir data/trust/year --seeds data/trust/year/seeds.txt --since 455d \
+  --max-repos 500 --max-rounds 10
+
+# 3. Solve every month (rank solves stale months itself; this shows each month's line first).
+npm run trust -- solve --dir data/trust/year --seeds data/trust/year/seeds.txt --all-months
+
+# 4. Rank every month as its own window, with the cluster known, 50 threads a month, two per
+#    author. Each month is dampened as of its own end (see trust rank, "Featured authors").
+npm run trust -- rank --dir data/trust/year --seeds data/trust/year/seeds.txt --all-months \
+  --members data/weeks/<week>/membership.json --per-month 50 --max-per-author 2
+#    -> data/trust/year/rank/all-months/
+
+# 5. The budget, nothing fetched or written; then the real run (resumable: run it again).
+npm run trust:lanes -- --rank data/trust/year/rank/all-months --out data/year/2026 \
+  --membership data/weeks/<week>/membership.json --from 2026-01 --to 2026-12 --dry-run
+npm run trust:lanes -- --rank data/trust/year/rank/all-months --out data/year/2026 \
+  --membership data/weeks/<week>/membership.json --from 2026-01 --to 2026-12
+
+# 6. What it costs to read, per month and for the year.
+npm run trust:size -- --digest data/year/2026
+```
+
+**What it does.** `--rank` must be a `trust rank --all-months` folder (one window is refused).
+For each month (every month the rank holds, within `--from` and `--to`), the first
+`--per-month` (30) rows of that month in `threads.tsv` make the trust lane and the first
+`--outside-per-month` (15) of `outside-threads.tsv` the outside lane; within a month the file's
+order is the month's own order (`monthRank`; `threadRank` is the row's place in the whole file).
+A thread that ranks in two months (a long thread) is listed in the month where it ranked highest
+(the better `monthRank`, then the trust lane before the outside lane, then the higher score, then
+the earlier month) and noted in the others under `elsewhere` (its id and where it is listed),
+counted as `counts.elsewhere`, and taking no place there. Each thread is then fetched once,
+exactly as the weekly mode fetches a thread the digest does not hold: one `getPostThread` of the
+root through the scraper's `XrpcClient` (its host, generic User-Agent, pacing, retries), the
+response cache in `<out>/.cache/http`, best first across months (every month's first thread, then
+every month's second, ...), with requests kept back for the profile checks. Every account in a
+fetched thread (authors, quoted authors, mentions) is read through `Consent.checkProfile`; then
+each month's threads are analysed together, apart from every other month, by the same composed
+code (`analyseApart` in `lib/lanes.mjs`: `findTags`, `analyze()`, `buildPrivate`,
+`buildSkeletons(..., outside: true)`) with that month as the window and the ledger's featured
+lookup as of the month's end. So every sensitivity mark, consent mark, opt-out,
+`!no-unauthenticated` label, request to the show, content label, small-account flag, bio note and
+the about-show rule is the scraper's own.
+
+**Not listed, only counted**, by reason: `excluded`, `consent`, `aboutShow`, `notFound` (including
+a thread deleted since), `budget`, `unchecked` (an account in the thread whose profile could not be
+read: the AppView did not return it, or its batch failed), `sameStory` (a second thread of a story
+already listed that month).
+
+**What it writes**, under `--out` (put it under `data/`, gitignored):
+
+| file | what |
+|---|---|
+| `skeletons/x-….json` | one per listed story, the scraper's skeleton format, `rank: null`, `month`, `outsideDigest: true`, lane hints; an id two months share is suffixed `-<month>` |
+| `skeletons/index.json`, `by-post.json` | the scraper's index (`late-cluster-skeletons/1`, rows with `month`) and post-to-skeleton map |
+| `lanes/<month>.trust.json`, `.md` | the month's trust lane (`late-cluster-lane/1`, with `month`, `elsewhere` and `counts`) |
+| `lanes/<month>.outside.json`, `.md` | the month's outside lane |
+| `lanes/year.md`, `year.json` | the table of contents: per month the window, entries listed of considered in each lane, threads ranked higher elsewhere, refusals by reason, bytes and estimated tokens (bytes / 4, labelled an estimate) of its two `.md` files and the skeletons they point at; and the year's totals |
+| `.cache/http/`, `.cache/profile-checks.json` | the response cache and when each profile was last read (private working state, never output) |
+
+Each month's `.md` opens with the weekly rule adjusted: that it is that month, that the scores come
+from the cluster as it was that month, that engagement counts are as of the fetch and not of the
+month, that a thread deleted since is gone, and the featured factors actually in force that month.
+An entry is the weekly entry without `inDigest` and `storyRank`, with `month` and `monthRank`.
+
+**The budget.** `--max-requests` defaults to 2000 here. The dry run prints the thread fetches not
+yet cached, the profile batches (one per 25 accounts: exact for threads already cached, five
+accounts guessed for each thread not yet fetched; a profile read in the last
+`--profile-max-age-hours`, 24, is not read again) and the total; a real run whose plan is over the
+budget refuses to start (exit 1) unless `--force`, which fetches the best of every month within
+it and counts the rest as `budget`. **Resumable**: a re-run makes no request for a cached thread or
+for a profile read within the hours (nor for an account found gone within them, which stays
+`unchecked`), so an interrupted or budget-cut run is finished by running it again; its output is
+then byte-identical.
+
+**Consent: how the year mode is weaker than the weekly one, and where it fails closed.** The
+consent filter matches an excluded account by DID and by every handle and display name it has
+seen for that DID (`Consent.see`). The weekly mode teaches it from the digest's response cache: a
+week of every author view the scrape read, so an account on the opt-out list is matched by every
+name it used that week, and a handle on the list is tied to its DID. The year mode has no such
+cache. It learns from: the opt-out list; the fetched threads (every author, quoted author and
+mention); the fresh profiles; its own cache from an earlier run; every `reviewers/about-show.json`
+under `data/weeks/` and `data/ranges/` on the machine and any `--about-show` file (requests to the
+show the weekly scrapes caught); and the response cache of any scrape folder given with
+`--names-from` (repeatable). It never asks the AppView about an excluded account (that is the
+opt-out rule), so:
+
+- An opted-out account that appears nowhere in the fetched threads is known only by its DID: a
+  post in a listed thread that names it by a plain-text handle or display name, without a mention
+  facet, is not redacted, where a weekly run that had seen the account would redact it. A mention
+  facet, a link to its profile or its DID in text is still caught (they carry the DID).
+- A handle on the opt-out list is tied to a DID only if that handle is seen in a fetched thread
+  or a cache read; an account that changed its handle since being listed is missed (prefer DIDs on
+  the list, as the scraper says).
+- A request to the show made during the year is known only if a weekly scrape on this machine
+  caught it (the reviewers then add it to `optout.json`, which always applies) or it is inside a
+  fetched thread.
+- **Fail closed**: a thread with any account whose profile could not be read (not returned, or its
+  batch failed) is not listed (`unchecked`; `budget` when the budget cut the batch). A profile up to
+  `--profile-max-age-hours` old counts as fresh (0 reads every profile again on every run); the
+  weekly mode reads them fresh every run.
+
+**Measured so far** (the first real crawl, December 2026; see "Measured"): 500 repos is about
+11 GB downloaded and 229 MB kept for 125 days (`--since 125d`); a year (`--since 455d`) keeps more
+on disk, roughly in proportion to the days kept, not yet measured. Ranking a nine-day window took
+1.3 s (under 2 s) over 250k actions. On a real nine-day window the two trust lanes (75 entries, 65
+skeletons) cost about 0.53M estimated tokens to read in full against 2.23M for the five current
+lanes. **Not yet measured**: a crawl with `--since 455d` (download, disk, rounds to stability);
+`rank --all-months` over fifteen months (time and memory: it holds a month's actions at once);
+how many requests a real year plan needs (the guess of five accounts a thread) and how many
+threads are refused or deleted; what the year's lanes cost in tokens.
+
+**Limits.** `--max-per-author` with `--all-months` caps an author's threads over the whole file,
+not per month (rank's behaviour). The cluster for member flags is `--membership`; without it only
+the rank's seeds count as the cluster, and `year.md` says so. Engagement counts and profiles are
+today's, not the month's. A month's threads are analysed together, so two of them joined by a quote
+are one story; threads in different months never are.
 
 ## Commands
 
@@ -408,7 +553,7 @@ crawl: stopped: the ranking is stable: the top 200 held for 2 rounds running (ov
 (it is not recorded, so a second `crawl` asks again); `unreachable` is recorded and is not a
 failure. Resuming a crawl on the same `--dir` skips everything settled.
 
-### `trust rank --dir <dir> --seeds <list> (--month 2026-03 | --since <date> --until <date> | --all-months) [--top 1000] [--per-month 300] [--accounts 1000] [--max-per-author 0] [--followers <tsv>] [--label <name>] [--members <file>] [--featured-factor 0.5 \| --no-featured] [--as-of-episode <id>] [--restart <a>]`
+### `trust rank --dir <dir> --seeds <list> (--month 2026-03 | --since <date> --until <date> | --all-months) [--top 1000] [--per-month 300] [--accounts 1000] [--max-per-author 0] [--followers <tsv>] [--label <name>] [--members <file>] [--featured-factor 0.5 \| --no-featured] [--as-of-episode <id>] [--skip-empty-episodes] [--restart <a>]`
 
 Ranks the posts acted on inside the window, and their threads, by the trust of who acted.
 
@@ -473,7 +618,18 @@ score(post) = Σ over distinct accounts u that replied to, quoted, reposted or l
   `--featured-factor <x>` replaces `lastFactor` for one run, `--no-featured` turns it off, and
   `--as-of-episode <id>` counts k as if that aired episode were the latest (later episodes and
   appearances in them are ignored, whatever the window), for re-running a past window as it
-  stood. A missing tracker is an error while it is on (`--no-featured` ranks without it).
+  stood. **With `--all-months` each month is dampened as of its own end**: an episode dated after
+  the month's end has not aired as far as that month goes, so an account featured in November is
+  not dampened in March, and one featured in March counts k from March's own latest episode
+  (`--as-of-episode`, when given, is one fixed point for every month). `rank.json`'s `featured`
+  keeps the window's end at its top level, as before, and adds `perMonth: true` and `byMonth`:
+  for each month its `asOf`, `airedEpisodes`, `emptyEpisodesSkipped`, `accountsDampened` and
+  `byFactor` (counts only). **Empty episodes**: `rank.featured.countEmptyEpisodes` (true, the rule
+  as it was) counts every aired episode in k; false, or `--skip-empty-episodes` for one run, leaves
+  out an aired episode in which nobody has a counted appearance (not marked `aired: false`, in a
+  role `roles` counts), so a guest is not let off sooner because an episode had no guests.
+  `rank.json` records `countEmptyEpisodes`, where it came from and `emptyEpisodesSkipped` (episode
+  ids). A missing tracker is an error while it is on (`--no-featured` ranks without it).
   `posts.tsv`, `threads.tsv`, `outside.tsv` and `outside-threads.tsv` carry `rawScore` (the sum
   above) and `featuredFactor` (1 when none) right after `score`, which is the dampened value the
   lists are ranked by. `rank.json`'s `featured` records the rule, `lastFactor` (and whether it
@@ -710,6 +866,7 @@ are honoured, and certificates come from the system store plus `SSL_CERT_FILE` /
 | `rank.top`, `perMonth`, `accounts`, `maxPerAuthor` | 1000, 300, 1000, 0 | posts and threads for one window, per month with `--all-months`, rows in the window's `accounts.tsv`, threads one root author may hold in `threads.tsv` (0: no cap) |
 | `rank.featured.path`, `episodesPath` | the ledger's `featured.json`, `episodes/` | the tracker (its folder is the ledger, whose episode files give aired and order) and where `<id>/episode.json` gives an air date; relative to the config's folder; `episodesPath` null to skip |
 | `rank.featured.enabled`, `lastFactor`, `recovery`, `roles` | true, 0.5, 0.5, null | dampening featured authors (see `trust rank`): on or off, the factor for the latest aired episode, how much of the dampening stays per aired episode since, the roles that count (null: all) |
+| `rank.featured.countEmptyEpisodes` | true | whether an aired episode that featured nobody counts in k; `--skip-empty-episodes` sets it false for one run |
 | `rank.outside.minMemberActors`, `maxPerAuthor`, `minHops`, `top` | 3, 2, 0, 300 | `--members`: distinct cluster accounts an outside post or thread needs, posts and threads one author may hold (0: no cap), the fewest follow hops from the seeds an author may be (0: off; no known path always passes), rows written |
 | `crawl.maxRepos`, `maxRounds` | 200, 8 | `trust crawl`'s budget of repos over the whole crawl, and its rounds |
 | `crawl.stableTop`, `stableOverlap`, `stableSpearman`, `stableRounds` | 200, 0.95, 0.98, 2 | the stopping rule: the top N round against round, the overlap and Spearman a stable round needs, and how many stable rounds running stop the crawl |
@@ -834,6 +991,27 @@ seeds and the members file) and no refused author in any file written; a second 
 byte-identical from the cache (threads cached, profiles asked again); `--dry-run` writing and
 fetching nothing; a rank without `--members`. The size report against byte counts of the
 fixtures, the group totals, the CLI and its exit codes.
+
+Per-month as-of and empty episodes (`tests/rank.rs`): with `--all-months`, an account featured
+in an episode aired on 15 March is not dampened in February (factor 1) and is in March (0.5),
+another one episode further back is 0.75 in March, `byMonth` gives each month's aired order and
+factors, the output is byte-identical on a re-run, and a single window keeps one as-of point; an
+aired episode that featured nobody counting in k by default (0.875) and skipped with
+`--skip-empty-episodes` or `countEmptyEpisodes: false` (0.75, the two runs byte-identical),
+recorded in `rank.json`, and refused beside `--no-featured`.
+
+`test/year.test.mjs` (Node, in `npm test`; the scraper's client with a mocked fetch): two months
+with threads of their own and one long thread in both (listed in February, where it ranked first,
+noted in January) and an outside thread in both (listed in January); a refusal for each reason
+(an opted-out author never asked about, `!no-unauthenticated` from the fresh profile, about the
+show, an adult label, a deleted thread, a replier whose profile the AppView does not return, a quote
+of a listed thread as the same story, and the budget); the rule text with the month, the as-of-fetch
+counts and the factors in force that month; `year.md` and its byte counts; the index and by-post map;
+no actor and no refused author in any file; a second run with no request and byte-identical, and
+profiles read again a day later; the dry run's plan, a real run over the budget refused before any
+request and run with `--force`; every profile batch failing leaving nothing listed; two folders
+byte-identical; `trust:size` on the year folder; the command line. `test/lanes.test.mjs` also checks
+that each lane's footer gives every refusal reason with the JSON's numbers.
 
 `test/compare.test.mjs` (Node, in the root `npm test`): fixtures in the digest's and `rank`'s
 shapes; the accounts overlap, Spearman, outsiders and least-trusted members; membership.json

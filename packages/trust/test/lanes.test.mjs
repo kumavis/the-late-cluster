@@ -278,3 +278,20 @@ test('size: per lane and in total, current lanes against trust lanes, tokens lab
   assert.equal(spawnSync(process.execPath, [join(BIN, 'size.mjs'), '--digest', join(D, 'nope')], { encoding: 'utf8' }).status, 1)
   assert.ok(existsSync(join(D, 'trust', 'index.json')))
 })
+
+test('lanes: every footer gives each refusal reason with the numbers its JSON holds', async () => {
+  const { D, R } = fixtures()
+  await buildLanes({ digestDir: D, rankDir: R, top: 6, outsideTop: 5, maxRequests: 6, fetchImpl: fakeAppView().fetchImpl, sleep: async () => {}, config: testConfig(), ledgerDir: null, env: {} })
+  for (const lane of ['trust', 'outside']) {
+    const j = JSON.parse(readFileSync(join(D, 'lanes', `${lane}.json`), 'utf8'))
+    const footer = readFileSync(join(D, 'lanes', `${lane}.md`), 'utf8').trim().split('\n').at(-1)
+    const words = { excluded: 'excluded', consent: 'for consent', aboutShow: 'about the show', notFound: 'not found', budget: 'not fetched', sameStory: 'the same story' }
+    for (const [k, v] of Object.entries(j.counts.refused)) assert.match(footer, new RegExp(`(?:: |, )${v} ${words[k]}`), `${lane} ${k}: ${footer}`)
+  }
+  // The bug this guards: the opted-out author counted as excluded in outside.json was printed as "1 for consent".
+  const outside = JSON.parse(readFileSync(join(D, 'lanes', 'outside.json'), 'utf8'))
+  assert.deepEqual([outside.counts.refused.excluded, outside.counts.refused.consent], [1, 0])
+  const md = readFileSync(join(D, 'lanes', 'outside.md'), 'utf8')
+  assert.match(md, /Not listed: 1 excluded \(/)
+  assert.match(md, /, 0 for consent \(/)
+})

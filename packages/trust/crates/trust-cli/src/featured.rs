@@ -17,6 +17,10 @@
 //! An appearance marked `"aired": false` in the tracker is not counted either (the scraper drops
 //! that field and relies on the episode's file; on the committed ledger the two agree).
 //!
+//! With `countEmptyEpisodes` false (`--skip-empty-episodes`), an aired episode in which nobody
+//! has a counted appearance (one not marked `"aired": false`, in a role that counts) is left out
+//! of the order, so it does not add to k.
+//!
 //! For an author whose most recent counted appearance is in the k-th aired episode from the
 //! latest (k = 1 for the latest), the factor is `1 - (1 - lastFactor) * recovery^(k-1)`. It
 //! multiplies the score of every post they wrote and every thread they rooted; their actions on
@@ -38,6 +42,8 @@ pub struct FeaturedArgs {
     pub last_factor: Option<f64>,
     /// `--as-of-episode`: compute k as if this were the latest aired episode.
     pub as_of_episode: Option<String>,
+    /// `--skip-empty-episodes`: `rank.featured.countEmptyEpisodes` false for this run.
+    pub skip_empty_episodes: bool,
 }
 
 /// The factors in force for one ranking.
@@ -139,6 +145,15 @@ impl Featured {
             }
             None => order.into_iter().filter(|(ms, _)| ms.is_none_or(|m| m <= as_of)).map(|x| x.1).collect(),
         };
+        // Episodes that featured nobody: kept in k unless countEmptyEpisodes is false.
+        let count_empty = fc.count_empty_episodes && !args.skip_empty_episodes;
+        let featured_in: std::collections::HashSet<&str> = rows
+            .iter()
+            .flat_map(|(_, apps)| apps.iter())
+            .filter(|a| !a.aired_false && role_counts(&a.role))
+            .map(|a| a.episode.as_str())
+            .collect();
+        let (order, empty): (Vec<String>, Vec<String>) = order.into_iter().partition(|e| count_empty || featured_in.contains(e.as_str()));
         let pos: HashMap<&str, usize> = order.iter().enumerate().map(|(i, e)| (e.as_str(), i)).collect();
 
         let recovery = fc.recovery;
@@ -168,6 +183,9 @@ impl Featured {
                 None => json!({ "time": iso(as_of) }),
             },
             "airedEpisodes": order,
+            "countEmptyEpisodes": count_empty,
+            "countEmptyEpisodesFrom": if args.skip_empty_episodes { "--skip-empty-episodes" } else { "rank.featured.countEmptyEpisodes" },
+            "emptyEpisodesSkipped": empty,
             "accountsDampened": factors.len(),
             "byFactor": by_k.iter().map(|(k, n)| json!({ "k": k, "factor": factor(last, recovery, *k), "accounts": n })).collect::<Vec<_>>(),
             "problems": problems,

@@ -27,7 +27,7 @@ trust: rank accounts by EigenTrust from the show's seed accounts (packages/trust
   trust rank     --dir data/trust/<label> --seeds <file> (--month 2026-03 | --since <date> --until <date> | --all-months)
                  [--top 1000] [--per-month 300] [--accounts 1000] [--max-per-author 0] [--followers <tsv>] [--label <name>]
                  [--members <membership.json>]   (also outside.tsv and outside-threads.tsv)
-                 [--featured-factor 0.5 | --no-featured] [--as-of-episode <id>]
+                 [--featured-factor 0.5 | --no-featured] [--as-of-episode <id>] [--skip-empty-episodes]
 
   every command: [--exclude <file>]... [--config <trust.json>]
   solve, frontier, crawl, rank: [--restart <a>] instead of solve.restart; lower reaches further from
@@ -57,7 +57,7 @@ struct Args {
     flags: BTreeSet<String>,
 }
 
-const FLAGS: &[&str] = &["all-months", "per-seed", "no-featured", "help"];
+const FLAGS: &[&str] = &["all-months", "per-seed", "no-featured", "skip-empty-episodes", "help"];
 
 impl Args {
     fn parse(raw: &[String], allowed: &[&str]) -> Result<Args> {
@@ -356,6 +356,7 @@ fn cmd_rank(raw: &[String]) -> Result<i32> {
             "featured-factor",
             "no-featured",
             "as-of-episode",
+            "skip-empty-episodes",
         ],
     )?;
     let cfg = load_config(&a)?;
@@ -395,10 +396,13 @@ fn cmd_rank(raw: &[String]) -> Result<i32> {
                 x => x,
             },
             as_of_episode: a.one("as-of-episode").map(String::from),
+            skip_empty_episodes: a.flag("skip-empty-episodes"),
         },
     };
-    if args.featured.off && (args.featured.last_factor.is_some() || args.featured.as_of_episode.is_some()) {
-        return Err(usage("--no-featured goes alone: not with --featured-factor or --as-of-episode"));
+    if args.featured.off
+        && (args.featured.last_factor.is_some() || args.featured.as_of_episode.is_some() || args.featured.skip_empty_episodes)
+    {
+        return Err(usage("--no-featured goes alone: not with --featured-factor, --as-of-episode or --skip-empty-episodes"));
     }
     let started = std::time::Instant::now();
     let o = rank::run(&cfg, &log, &args)?;

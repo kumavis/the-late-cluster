@@ -35,6 +35,7 @@ export function sizeReport(digestDir) {
   digestDir = resolve(digestDir)
   const lanesDir = join(digestDir, 'lanes')
   if (!existsSync(lanesDir)) throw new Error(`${lanesDir}: not found (a scrape folder with lanes/)`)
+  if (existsSync(join(lanesDir, 'year.json'))) return yearSizeReport(digestDir)
   const names = readdirSync(lanesDir).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5)).sort()
   const lanes = []
   for (const lane of names) {
@@ -82,6 +83,7 @@ const kb = (b) => (b >= 10_240 ? `${(b / 1024).toFixed(0)} KB` : `${b} B`)
 const n = (x) => x.toLocaleString('en-GB')
 
 export function renderSize(r) {
+  if (r.format === 'late-cluster-lane-sizes-year/1') return renderYearSize(r)
   const rows = [['lane', 'entries', 'skeletons', 'lane .md', 'skeleton files', 'tokens (estimate)']]
   for (const l of r.lanes) rows.push([`${l.lane}${l.group === 'trust' ? ' *' : ''}`, n(l.entries), n(l.skeletons) + (l.missingSkeletons ? ` (${l.missingSkeletons} missing)` : ''), kb(l.mdBytes), kb(l.skeletonBytes), `~${n(l.tokensEstimate)}`])
   const t = r.totals
@@ -92,4 +94,69 @@ export function renderSize(r) {
   const w = rows[0].map((_, i) => Math.max(...rows.map((row) => String(row[i]).length)))
   const fmt = (row) => row.map((c, i) => (i === 0 ? String(c).padEnd(w[i]) : String(c).padStart(w[i]))).join('  ')
   return [`Lane sizes for ${r.digest}`, '', fmt(rows[0]), ...rows.slice(1).map(fmt), '', `* a trust lane. ${r.note}`, ''].join('\n')
+}
+
+/**
+ * The year look back's folder (trust:lanes without a digest): per month, the trust and outside
+ * lanes' .md files and the skeletons they point at, then the whole year with each skeleton counted
+ * once. Read from the files on disk, not from year.json's own figures.
+ */
+export function yearSizeReport(dir) {
+  dir = resolve(dir)
+  const lanesDir = join(dir, 'lanes')
+  const year = JSON.parse(readFileSync(join(lanesDir, 'year.json'), 'utf8'))
+  const months = []
+  const union = new Map()
+  let mdTotal = 0
+  for (const { month } of year.months ?? []) {
+    const row = { month, lanes: {}, entries: 0, mdBytes: 0, skeletons: 0, missingSkeletons: 0, skeletonBytes: 0 }
+    const paths = new Map()
+    for (const lane of TRUST_LANES) {
+      const f = join(lanesDir, `${month}.${lane}.json`)
+      if (!existsSync(f)) continue
+      const slice = JSON.parse(readFileSync(f, 'utf8'))
+      const ids = Array.isArray(slice.skeletons) ? slice.skeletons : laneSkeletonIds(slice)
+      const files = new Map((slice.entries ?? []).filter((e) => e.id && e.file).map((e) => [e.id, resolve(dir, e.file)]))
+      for (const id of ids) {
+        const p = files.get(id) ?? join(dir, 'skeletons', `${id}.json`)
+        if (existsSync(p)) paths.set(id, p)
+        else row.missingSkeletons++
+      }
+      const md = size(join(lanesDir, `${month}.${lane}.md`))
+      row.lanes[lane] = { entries: (slice.entries ?? []).length, elsewhere: (slice.elsewhere ?? []).length, mdBytes: md }
+      row.entries += (slice.entries ?? []).length
+      row.mdBytes += md
+    }
+    row.skeletons = paths.size
+    row.skeletonBytes = [...paths.values()].reduce((n, p) => n + size(p), 0)
+    row.tokensEstimate = tokensEstimate(row.mdBytes + row.skeletonBytes)
+    for (const [id, p] of paths) union.set(id, p)
+    mdTotal += row.mdBytes
+    months.push(row)
+  }
+  const skeletonBytes = [...union.values()].reduce((n, p) => n + size(p), 0)
+  const tocBytes = size(join(lanesDir, 'year.md'))
+  const all = folderBytes(join(dir, 'skeletons'))
+  return {
+    format: 'late-cluster-lane-sizes-year/1',
+    digest: dir,
+    note: 'tokens are an estimate: bytes / 4. A month is read as its two lane .md files plus each skeleton they point at; the year total counts each skeleton once and adds year.md.',
+    months,
+    totals: {
+      entries: months.reduce((n, r) => n + r.entries, 0), skeletons: union.size, mdBytes: mdTotal + tocBytes, tocBytes, skeletonBytes,
+      tokensEstimate: tokensEstimate(mdTotal + tocBytes + skeletonBytes),
+      skeletonsFolder: { files: all.files, bytes: all.bytes, tokensEstimate: tokensEstimate(all.bytes) },
+    },
+  }
+}
+
+export function renderYearSize(r) {
+  const rows = [['month', 'entries', 'skeletons', 'lane .md', 'skeleton files', 'tokens (estimate)']]
+  for (const m of r.months) rows.push([m.month, n(m.entries), n(m.skeletons) + (m.missingSkeletons ? ` (${m.missingSkeletons} missing)` : ''), kb(m.mdBytes), kb(m.skeletonBytes), `~${n(m.tokensEstimate)}`])
+  const t = r.totals
+  rows.push(['year (+ year.md)', n(t.entries), n(t.skeletons), kb(t.mdBytes), kb(t.skeletonBytes), `~${n(t.tokensEstimate)}`])
+  rows.push(['skeletons/ (all)', '', n(t.skeletonsFolder.files), '', kb(t.skeletonsFolder.bytes), `~${n(t.skeletonsFolder.tokensEstimate)}`])
+  const w = rows[0].map((_, i) => Math.max(...rows.map((row) => String(row[i]).length)))
+  const fmt = (row) => row.map((c, i) => (i === 0 ? String(c).padEnd(w[i]) : String(c).padStart(w[i]))).join('  ')
+  return [`Lane sizes for the year look back in ${r.digest}`, '', fmt(rows[0]), ...rows.slice(1).map(fmt), '', r.note, ''].join('\n')
 }

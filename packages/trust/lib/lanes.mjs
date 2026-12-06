@@ -119,10 +119,8 @@ function candidates(lane, rows, n, postRows) {
   }))
 }
 
-/** One sentence on the featured rule, when trust rank ran with it. */
-const featuredNote = (I) => (I.meta.featured?.enabled
-  ? ` Accounts the show featured in recent aired episodes have the scores of their threads lowered (times ${I.meta.featured.lastFactor} for the latest episode, recovering with each aired episode since), so the ranking leans toward people the show has not had on.`
-  : '')
+/** One sentence on the featured rule, when trust rank ran with it: the factors in force. */
+const featuredNote = (I) => featuredRule(I.meta.featured, { when: 'in this window' })
 
 const RULES = {
   trust: (I, n) => `The threads the trust ranking puts first for this window (the top ${n} of threads.tsv from trust rank, ${I.meta.window?.start?.slice(0, 10)} to ${I.meta.window?.end?.slice(0, 10)}). What trust is: an EigenTrust score, a personalised PageRank from the show's seed accounts over who follows, replies to, quotes, reposts and likes whom, read from public repos; an account is trusted when accounts the seeds trust interact with it. A thread's score is the sum, over the distinct accounts that replied to, quoted, reposted or liked a post in it inside the window, of that account's trust times the action's weight, each account counted once at its strongest action. Each entry gives that score, how many accounts acted and how many of them are the cluster's (counts only: who acted is never listed), how far the author is from the seeds by known follows, and whether the digest already holds the thread and at what story rank. A thread the digest does not hold was fetched and analysed apart from it, so it changes no other story, score or rank. Trust orders where to look and decides nothing else: every consent, topic and tone rule still applies to every post, and threads those rules refuse, or that are about the show, are counted and not listed.${featuredNote(I)}`,
@@ -230,23 +228,11 @@ export async function buildLanes({ digestDir, rankDir, out, top = 40, outsideTop
   }
 
   // Analysed apart from the digest, exactly as run.js analyses a tagged outside thread.
-  let dOut = null
-  let sk = null
   const featured = featuredLookup(loadLedger(ledgerDir === undefined ? join(REPO_ROOT, 'docs', 'ledger') : ledgerDir, { repoRoot: REPO_ROOT }), window.end)
-  const posts = [...store.posts.values()]
-  if (posts.length) {
-    const times = posts.map((p) => Date.parse(p.time)).filter(Number.isFinite)
-    const outWindow = { ...window, start: Math.min(window.start, Date.parse(I.meta.window?.start) || Infinity, ...times), end: Math.max(window.end, Date.parse(I.meta.window?.end) || 0, ...times.map((t) => t + 1)) }
-    const tags = findTags(posts, { lookup: (u) => store.posts.get(u) ?? null, dids: showSet, matcher: showMatcher(config.show), cfg: config.lanes?.tagged ?? {}, window: outWindow })
-    dOut = analyze({
-      posts, memberDids, members: [], reposts: new Map(), window: outWindow, baselineStart: outWindow.start, baselineWeeks: 0, priorPosts: [], consent, scoring: config.scoring, profiles,
-      featured, safety: config.safety, show: { ...config.show, performableThreads: { ...(config.show.performableThreads ?? {}), count: 0 } }, games: {}, tagged: tagSets(tags),
-    })
-    for (const st of dOut.stories) st.id = 'x-' + st.id.replace(/^s-/, '')
-    const priv = buildPrivate({ bios, consent, members: [], authors: dOut.authors, memberDids })
-    sk = buildSkeletons({ d: dOut, window: I.digest.window, profiles, bios, memberDids, bioReview: new Set(priv.review.keys()), featured, config, outside: true })
-  }
-  const aboutShowUris = new Set(dOut?.reviewers.aboutShow.posts.map((p) => p.uri) ?? [])
+  const { dOut, sk, aboutShowUris } = analyseApart({
+    posts: [...store.posts.values()], store, window, span: [Date.parse(I.meta.window?.start), Date.parse(I.meta.window?.end)],
+    skWindow: I.digest.window, memberDids, consent, config, profiles, bios, featured, showSet,
+  })
 
   // Each fetched thread to its skeleton, or the reason it is not listed.
   for (const c of all) {
@@ -255,15 +241,10 @@ export async function buildLanes({ digestDir, rankDir, out, top = 40, outsideTop
     const f = fetched.get(c.root)
     if (f !== 'ok') { c.refused = f ?? 'notFound'; continue }
     if (consent.excludedDid(c.author)) { c.refused = 'excluded'; continue }
-    const rootPost = dOut.postsByUri.get(c.root) ?? dOut.context.get(c.root)
-    if (dOut.addressedByUri.has(c.root) || aboutShowUris.has(c.root) || rootPost?.aboutShow) { c.refused = 'aboutShow'; continue }
-    if (!rootPost) { c.refused = 'consent'; continue }
-    const id = c.posts.map((u) => sk.storyOfPost.get(u)).find(Boolean)
-    if (!id) { c.refused = dOut.stories.some((s) => s.aboutShow && (s._posts ?? s.posts).some((p) => p.uri === c.root)) ? 'aboutShow' : 'consent'; continue }
-    if (sk.files.get(id).excluded) { c.refused = 'consent'; continue }
-    if (!profiles.has(c.author)) { c.refused = 'budget'; continue }
-    if (indexRows.has(id)) { c.inDigest = true }
-    c.id = id
+    const v = verdictFor(c, { dOut, sk, aboutShowUris, profiles })
+    if (v.refused) { c.refused = v.refused; continue }
+    if (indexRows.has(v.id)) { c.inDigest = true }
+    c.id = v.id
   }
 
   // The new skeletons: only those an entry points at, each with its lane hints.
@@ -370,6 +351,85 @@ export async function buildLanes({ digestDir, rankDir, out, top = 40, outsideTop
   return { dryRun: false, out, lanes: lanesOut, index, warnings, requests: client.stats.requests, cacheHits: client.stats.cacheHits, budgetExhausted: client.budgetHit || all.some((c) => c.refused === 'budget'), cacheFilesRead, askedTheShow }
 }
 
+/**
+ * Fetched threads analysed apart from any digest, exactly as run.js analyses a tagged thread
+ * outside the cluster: findTags, analyze() with the scraper's config, buildPrivate and
+ * buildSkeletons(..., outside: true), story ids made `x-`. `span` widens the analysis window to
+ * the rank's window; the posts' own times widen it further, as run.js does.
+ */
+export function analyseApart({ posts, store, window, span = [], skWindow, memberDids, consent, config, profiles, bios, featured, showSet }) {
+  if (!posts.length) return { dOut: null, sk: null, aboutShowUris: new Set() }
+  const times = posts.map((p) => Date.parse(p.time)).filter(Number.isFinite)
+  const [s0, s1] = span
+  const outWindow = { ...window, start: Math.min(window.start, Number.isFinite(s0) ? s0 : Infinity, ...times), end: Math.max(window.end, Number.isFinite(s1) ? s1 : 0, ...times.map((t) => t + 1)) }
+  const tags = findTags(posts, { lookup: (u) => store.posts.get(u) ?? null, dids: showSet, matcher: showMatcher(config.show), cfg: config.lanes?.tagged ?? {}, window: outWindow })
+  const dOut = analyze({
+    posts, memberDids, members: [], reposts: new Map(), window: outWindow, baselineStart: outWindow.start, baselineWeeks: 0, priorPosts: [], consent, scoring: config.scoring, profiles,
+    featured, safety: config.safety, show: { ...config.show, performableThreads: { ...(config.show.performableThreads ?? {}), count: 0 } }, games: {}, tagged: tagSets(tags),
+  })
+  for (const st of dOut.stories) st.id = 'x-' + st.id.replace(/^s-/, '')
+  const priv = buildPrivate({ bios, consent, members: [], authors: dOut.authors, memberDids })
+  const sk = buildSkeletons({ d: dOut, window: skWindow, profiles, bios, memberDids, bioReview: new Set(priv.review.keys()), featured, config, outside: true })
+  return { dOut, sk, aboutShowUris: new Set(dOut.reviewers.aboutShow.posts.map((p) => p.uri)) }
+}
+
+/**
+ * A fetched thread's skeleton, or why it is not listed: about the show (its own thread, a post
+ * about it or addressed to it), consent (the root withheld or dropped, or its story left out), or
+ * budget (its author's fresh profile was not read). The thread must have been fetched and its
+ * author not excluded; the caller checks both first.
+ */
+export function verdictFor(c, { dOut, sk, aboutShowUris, profiles }) {
+  if (!dOut) return { refused: 'consent' }
+  const rootPost = dOut.postsByUri.get(c.root) ?? dOut.context.get(c.root)
+  if (dOut.addressedByUri.has(c.root) || aboutShowUris.has(c.root) || rootPost?.aboutShow) return { refused: 'aboutShow' }
+  if (!rootPost) return { refused: 'consent' }
+  const id = c.posts.map((u) => sk.storyOfPost.get(u)).find(Boolean)
+  if (!id) return { refused: dOut.stories.some((s) => s.aboutShow && (s._posts ?? s.posts).some((p) => p.uri === c.root)) ? 'aboutShow' : 'consent' }
+  if (sk.files.get(id).excluded) return { refused: 'consent' }
+  if (!profiles.has(c.author)) return { refused: 'budget' }
+  return { refused: null, id }
+}
+
+/** What each refusal reason means, in the order a lane's footer gives them. */
+export const REFUSAL_WORDS = {
+  excluded: 'excluded (the opt-out list, a request to the show, or !no-unauthenticated)',
+  consent: 'for consent (the root post or its story withheld by the consent or label rules)',
+  aboutShow: 'about the show (for reviewers)',
+  notFound: 'not found',
+  budget: 'not fetched, or a profile not read, within the request budget',
+  unchecked: 'not checked: an account in the thread whose profile could not be read',
+  sameStory: 'the same story as one above',
+}
+
+/** The footer's "Not listed" clause: every reason the lane's counts hold, with the JSON's own numbers. */
+export function refusalText(refused = {}) {
+  const keys = [...Object.keys(REFUSAL_WORDS).filter((k) => k in refused), ...Object.keys(refused).filter((k) => !(k in REFUSAL_WORDS)).sort()]
+  return keys.map((k) => `${refused[k]} ${REFUSAL_WORDS[k] ?? k}`).join(', ')
+}
+
+const fmtFactor = (x) => String(Math.round(Number(x) * 10000) / 10000)
+const kAgo = (k) => (k === 1 ? 'the guests of the latest aired episode' : k === 2 ? 'those of the episode before' : `those last featured ${k} aired episodes back`)
+
+/**
+ * One sentence on the featured rule as it was in force: the factors actually applied, from
+ * rank.json's `featured` (or one month of its `byMonth`), never a default. `when` names the
+ * period ("this window", "this month"); `f.asOf` says as of when.
+ */
+export function featuredRule(f, { when = 'this window', month = null } = {}) {
+  if (!f?.enabled) return ''
+  const m = month && f.byMonth ? f.byMonth[month] : null
+  const by = (m ?? f).byFactor ?? []
+  const asOf = (m ?? f).asOf?.episode ? `as if ${(m ?? f).asOf.episode} were the latest aired episode` : `as of ${String((m ?? f).asOf?.time ?? '').slice(0, 10) || 'the end of the window'}`
+  const stale = month && f.enabled && !f.byMonth
+    ? ' (this rank was made before the rule was evaluated month by month, so these factors are as of the end of the whole window for every month; run trust rank --all-months again for each month\'s own)'
+    : ''
+  const skip = f.countEmptyEpisodes === false ? '; aired episodes that featured nobody are not counted' : ''
+  if (!by.length) return ` Accounts the show featured in aired episodes would have the scores of their threads lowered, but none had been featured ${asOf}, so no score ${when} was lowered${stale}.`
+  const parts = by.map((b) => `times ${fmtFactor(b.factor)} for ${kAgo(b.k)} (${plural(b.accounts, 'account')})`)
+  return ` Accounts the show featured recently have the scores of their threads ${when} lowered, ${asOf}: ${parts.join(', ')}; the factor recovers towards 1 with each aired episode since${skip}${stale}. So the ranking leans toward people the show has not had on.`
+}
+
 /** A trust lane as short Markdown: the rule, one line per entry, and what was not listed. */
 export function renderTrustLane(slice) {
   const out = [`# Lane: ${slice.lane} (${slice.window})`, '', slice.rule, '']
@@ -377,6 +437,6 @@ export function renderTrustLane(slice) {
   for (const e of slice.entries) out.push(`${e.rank}. \`${e.id}\` ${e.line}${e.inDigest ? '' : ` (${e.file})`}`)
   if (!slice.entries.length) out.push('Nothing in this window.')
   const r = slice.counts.refused
-  out.push('', `Considered ${slice.counts.considered}: ${slice.counts.listed} listed (${slice.counts.inDigest} already in the digest, ${slice.counts.fetched} fetched). Not listed: ${r.excluded + r.consent} for consent, ${r.aboutShow} about the show (for reviewers), ${r.notFound} not found, ${r.budget} not fetched within the request budget, ${r.sameStory} the same story as one above.`)
+  out.push('', `Considered ${slice.counts.considered}: ${slice.counts.listed} listed (${slice.counts.inDigest} already in the digest, ${slice.counts.fetched} fetched). Not listed: ${refusalText(r)}.`)
   return out.join('\n') + '\n'
 }

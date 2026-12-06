@@ -1002,3 +1002,112 @@ fn restart_overrides_are_kept_apart_from_the_default_vectors() {
         assert!(err.contains("--restart must be between 0 and 1"), "{cmd}: {err}");
     }
 }
+
+/// A ledger of aired episodes `(id, date)` and a tracker of `(did, [episodes])`, in the world's
+/// folder under `name`.
+fn small_ledger(w: &World, name: &str, episodes: &[(&str, &str)], featured: &[(&str, &[&str])]) -> PathBuf {
+    let dir = w.dir.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (id, date) in episodes {
+        std::fs::write(dir.join(format!("{id}.json")), serde_json::json!({ "id": id, "aired": true, "date": date }).to_string()).unwrap();
+    }
+    let mut tracker = serde_json::Map::new();
+    for (did, eps) in featured {
+        let apps: Vec<serde_json::Value> =
+            eps.iter().map(|e| serde_json::json!({ "episode": e, "date": "2026-01-01", "role": "spoke" })).collect();
+        tracker.insert(did.to_string(), serde_json::json!({ "handle": "x.example", "appearances": apps }));
+    }
+    let p = dir.join("featured.json");
+    std::fs::write(&p, serde_json::Value::Object(tracker).to_string()).unwrap();
+    p
+}
+
+fn factor_in_month(rows: &Rows, key: &str, value: &str, month: &str) -> String {
+    rows.iter().find(|r| r[key] == value && r["month"] == month).unwrap_or_else(|| panic!("{value} not listed in {month}"))["featuredFactor"]
+        .clone()
+}
+
+#[test]
+fn all_months_dampens_each_month_as_of_its_own_end() {
+    let w = World::new("rank-featured-per-month");
+    // e1 aired in January with W; e2 on 15 March with V. February is ranked as of 1 March, when
+    // only e1 had aired: V is not dampened there. March is ranked as of 1 April: V is the latest
+    // guest (0.5) and W is one episode further back (0.75).
+    let tracker = small_ledger(&w, "ledger-pm", &[("e1", "2026-01-01"), ("e2", "2026-03-15")], &[(W, &["e1"]), (V, &["e2"])]);
+    let cfg = featured_config(&w, "trust-pm.json", &tracker, |_| {});
+    w.rank(&["--all-months", "--config", &cfg, "--label", "pm"]);
+    let dir = w.log.join("rank/pm");
+    let posts = tsv(&dir.join("posts.tsv"));
+    let v1 = uri(V, "v1");
+    assert_eq!(factor_in_month(&posts, "uri", &v1, "2026-02"), "1", "e2 had not aired by the end of February");
+    assert_eq!(factor_in_month(&posts, "uri", &v1, "2026-03"), "0.5");
+    assert_eq!(factor_in_month(&posts, "uri", &uri(W, "w1"), "2026-03"), "0.75");
+    let threads = tsv(&dir.join("threads.tsv"));
+    assert_eq!(factor_in_month(&threads, "root", &v1, "2026-02"), "1");
+    assert_eq!(factor_in_month(&threads, "root", &v1, "2026-03"), "0.5");
+
+    let fm = &meta(&dir)["featured"];
+    assert_eq!(fm["perMonth"], true);
+    assert_eq!(fm["airedEpisodes"], serde_json::json!(["e1", "e2"]), "the window's end, as before");
+    assert_eq!(fm["byMonth"]["2026-02"]["airedEpisodes"], serde_json::json!(["e1"]));
+    assert_eq!(fm["byMonth"]["2026-02"]["asOf"]["time"], "2026-03-01T00:00:00Z");
+    assert_eq!(fm["byMonth"]["2026-02"]["byFactor"], serde_json::json!([{ "k": 1, "factor": 0.5, "accounts": 1 }]));
+    assert_eq!(fm["byMonth"]["2026-03"]["airedEpisodes"], serde_json::json!(["e1", "e2"]));
+    assert_eq!(
+        fm["byMonth"]["2026-03"]["byFactor"],
+        serde_json::json!([{ "k": 1, "factor": 0.5, "accounts": 1 }, { "k": 2, "factor": 0.75, "accounts": 1 }])
+    );
+    assert!(!fm.to_string().contains("did:"), "counts only: {fm}");
+
+    // Deterministic.
+    let first = std::fs::read(dir.join("posts.tsv")).unwrap();
+    w.rank(&["--all-months", "--config", &cfg, "--label", "pm"]);
+    assert_eq!(std::fs::read(dir.join("posts.tsv")).unwrap(), first);
+
+    // A single window keeps one as-of point, its end: no byMonth.
+    w.rank(&[RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--config", &cfg, "--label", "range"]);
+    let fm = &meta(&w.log.join("rank/range"))["featured"];
+    assert!(fm.get("byMonth").is_none());
+    assert_eq!(factor_of(&tsv(&w.log.join("rank/range/posts.tsv")), "uri", &v1).2, "0.5");
+}
+
+#[test]
+fn empty_episodes_count_by_default_and_can_be_skipped() {
+    let w = World::new("rank-featured-empty");
+    // e2 featured nobody. V was in e1, W in e3.
+    let eps = [("e1", "2026-01-01"), ("e2", "2026-01-15"), ("e3", "2026-01-29")];
+    let tracker = small_ledger(&w, "ledger-empty", &eps, &[(V, &["e1"]), (W, &["e3"])]);
+    let cfg = featured_config(&w, "trust-e.json", &tracker, |_| {});
+    let base = ["--month", "2026-03", "--config", &cfg];
+
+    // Default (countEmptyEpisodes true): e2 counts, so V is three aired episodes back.
+    w.rank(&[&base[..], &["--label", "count"]].concat());
+    let p = tsv(&w.log.join("rank/count/posts.tsv"));
+    assert_eq!(factor_of(&p, "uri", &uri(V, "v1")).2, "0.875");
+    assert_eq!(factor_of(&p, "uri", &uri(W, "w1")).2, "0.5");
+    let fm = &meta(&w.log.join("rank/count"))["featured"];
+    assert_eq!(fm["countEmptyEpisodes"], true);
+    assert_eq!(fm["emptyEpisodesSkipped"], serde_json::json!([]));
+
+    // --skip-empty-episodes: e2 is left out of k, so V is two back.
+    w.rank(&[&base[..], &["--label", "skip", "--skip-empty-episodes"]].concat());
+    let p = tsv(&w.log.join("rank/skip/posts.tsv"));
+    assert_eq!(factor_of(&p, "uri", &uri(V, "v1")).2, "0.75");
+    assert_eq!(factor_of(&p, "uri", &uri(W, "w1")).2, "0.5");
+    let fm = &meta(&w.log.join("rank/skip"))["featured"];
+    assert_eq!(fm["countEmptyEpisodes"], false);
+    assert_eq!(fm["countEmptyEpisodesFrom"], "--skip-empty-episodes");
+    assert_eq!(fm["emptyEpisodesSkipped"], serde_json::json!(["e2"]));
+    assert_eq!(fm["airedEpisodes"], serde_json::json!(["e1", "e3"]));
+
+    // The config's switch does the same.
+    let cfg_skip = featured_config(&w, "trust-e-skip.json", &tracker, |v| v["rank"]["featured"]["countEmptyEpisodes"] = false.into());
+    w.rank(&["--month", "2026-03", "--config", &cfg_skip, "--label", "cfg-skip"]);
+    assert_eq!(std::fs::read(w.log.join("rank/cfg-skip/posts.tsv")).unwrap(), std::fs::read(w.log.join("rank/skip/posts.tsv")).unwrap());
+    assert_eq!(meta(&w.log.join("rank/cfg-skip"))["featured"]["countEmptyEpisodesFrom"], "rank.featured.countEmptyEpisodes");
+
+    // With --no-featured it is refused as a bad argument.
+    let (code, _, err) =
+        trust(&["rank", "--dir", w.l(), "--seeds", &w.seeds, "--month", "2026-03", "--no-featured", "--skip-empty-episodes"]);
+    assert_eq!(code, 2, "{err}");
+}
