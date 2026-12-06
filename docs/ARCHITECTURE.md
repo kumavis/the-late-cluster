@@ -45,13 +45,14 @@ the-late-cluster/
     show/                    @late-cluster/show: the studio (runtime + offline tools)
     site/                    @late-cluster/site: the archive index page generator
     scraper/                 @late-cluster/scraper: weekly Bluesky digest
+    trust/                   EigenTrust over public repos, from the seeds (Rust, a cargo workspace)
     bot/                     @late-cluster/bot: the show's Bluesky account
     writers-room/            @late-cluster/writers-room: the weekly production pipeline
   episodes/
     001-pilot/               one folder per episode (source)
   dist/
     episodes/001-pilot/      one folder per published episode (committed build)
-  data/                      scraper output (gitignored)
+  data/                      scraper and trust output (gitignored)
   preview/, shots/, video/   draft preview builds, review frames, video exports (gitignored)
   scripts/                   repo-level commands, Node builtins only
   .github/workflows/         ci.yml, deploy.yml, weekly-episode.yml
@@ -277,6 +278,10 @@ episode. `<seg>` is a segment id.
 | `npm run lookup -- --uri\|--url\|--text\|--author\|--story\|--thread <value> [--dir <digest>] [--fields a,b \| --full]` | print compact exact post records from the newest (or a given) digest |
 | `npm run media -- --dir <digest> --uri <at://…>` | fetch a post's pictures, or a video's thumbnail, from Bluesky's public CDN into `<digest>/media/` and print paths and alt text |
 | `npm run sources -- check <sources.json> [--dir <digest>] [--out <file.md>] [--json]` | the live source check: cited posts unchanged, accounts' bios, labels, pinned and recent posts; exit 1 when something needs a person, 0 with only notes |
+| `npm run trust -- fetch --dids <list> --out data/trust/<label> [--since <date>] [--max-repos 20] [--max-bytes <n>]` | resolve each DID's PDS, download its repo (`com.atproto.sync.getRepo`), extract events and posts into the log while it streams, discard the CAR; resumable from `repos.tsv`; prints the pilot report |
+| `npm run trust -- extract --car <file> --did <did> --out data/trust/<label>` | the same extraction from a CAR on disk |
+| `npm run trust -- solve --dir data/trust/<label> --seeds <list> [--month 2026-03 \| --all-months] [--per-seed]` | monthly local-trust matrices from the log, solved from the seeds; writes `trust/<month>.bin`, `.tsv` and `.per-seed.tsv`; prints the unfetched share |
+| `npm run trust -- frontier --dir data/trust/<label> --seeds <list> [--top 200]` | the highest-trust accounts not yet fetched, one DID per line, for the next `fetch` |
 | `npm run bot -- announce <ep> [--live]` | compose the announcement post; dry run unless `--live` |
 | `npm run bot -- post <ep> --video <file.mp4> --text-file <file> [--alt-file <file>] [--captions <file.vtt>] [--lang en] [--aspect <w>:<h>] [--upload-only] [--live]` | post the episode's video (no mention, no link), uploaded as a stream to the video service; `--upload-only` uploads and keeps the blob for a later post; dry run unless `--live` |
 | `npm run bot -- post --undo <post> [--live]` | delete one of the show's own posts (another account's is refused before any request); the dry run shows what goes with it; dry run unless `--live` |
@@ -289,6 +294,7 @@ episode. `<seg>` is a segment id.
 | `node packages/writers-room/bin/end-to-end.mjs` | all thirteen stages with the real tools and prepared subagent outputs, then remove every trace |
 | `npm run terraform -- <args>` | run Terraform in `terraform/` with the token loaded from `.secrets` |
 | `npm test` | every package's tests (Node builtins only: no install, no browser) |
+| `cargo test` in `packages/trust` | the trust package's tests (Rust, no network); not part of `npm test` |
 
 Exit codes are the same everywhere: `0` done, `1` refused or failed (a missing render, a stale
 build, a draft built into `dist/`), `2` bad arguments or an unknown episode or segment. Errors
@@ -401,6 +407,40 @@ and no credentials by default. `packages/scraper/README.md` has the detail.
 - **Lookup:** `npm run lookup` prints compact exact records (by URI, URL, text, author, story or
   thread), so agents never read `digest.json` whole.
 - What an episode actually used is recorded in `episodes/<id>/production/sources.json`.
+
+## Trust: `packages/trust`
+
+Ranks accounts by how much the seeds trust them, month by month over a year: a sparse
+EigenTrust over a local-trust graph built from public repos, so the show can later rank a
+year of posts through the seeds' eyes. `packages/trust/README.md` has the detail.
+
+- **Rust, apart from the Node packages.** A cargo workspace of two crates: `eigentrust`, the
+  solver (no I/O, rayon only), and `trust-cli`, the `trust` command. It is not an npm workspace;
+  its tests are `cargo test` and are not part of `npm test` or `npm run verify`, which stay
+  install-free. `npm run trust -- …` runs it with `cargo run --release`. Its build folder
+  (`packages/trust/target/`) is gitignored; `Cargo.lock` is committed.
+- **Seeds come from the scraper**: `--seeds` takes `membership.json` from
+  `npm run scrape -- --membership-only`, or any list of DIDs. Nothing here chooses seeds.
+- **The event log** in `data/trust/<label>/` (gitignored): accounts and post ids interned to
+  dense ids, monthly zstd files of fixed 20-byte event records (reply, quote, repost, like,
+  mention, follow), the fetched accounts' posts by month in the scraper's field names, and
+  `repos.tsv`, the resume state. A repo is committed all or nothing.
+- **The maths.** `t' = (1-a)(Cᵀt + d·p) + a·p` with the restart weight 0.15, dangling mass
+  returned to the seeds, the transpose in CSR, rows computed in parallel over ranges of equal
+  entry counts, bit-identical on any number of threads. Weights and the 90-day window with a
+  30-day half-life are in `packages/trust/config/trust.json`.
+- **Likes are read** (`likes.enabled: true`, the owner's ruling, 6 December 2026). With the
+  switch false, like records are skipped while parsing and never written.
+- **Consent.** The scraper's opt-out list is always applied, with any `--exclude`: an excluded
+  account is never fetched and is removed as a row and a column before anything is solved. A
+  repo whose profile carries `!no-unauthenticated` keeps nothing. Follow, like and interaction
+  relationships are computed with and never committed.
+- **Politeness** is the scraper's: the generic User-Agent, read-only and unauthenticated, two
+  requests in flight per host, backoff that honours `retry-after`, a hard budget of repos per
+  run (20 by default: the pilot) and a size ceiling per repo.
+- **The adaptive crawl:** fetch the seeds, solve, fetch the `frontier`, repeat until the trust on
+  unfetched accounts is under 5%.
+- Ranking posts (`trust rank`) is the next step and is not built.
 
 ## The bot: `packages/bot`
 
@@ -602,6 +642,10 @@ owner's choice, which is recorded in the DNA, not the constitution.
 - **Rendered assets live only in `dist/`.** See the size budget.
 - **Site, scraper, bot and verify use Node builtins only.** CI and deploy need no install,
   and the supporting packages cannot break each other through a shared lockfile.
+- **Rust lives only in `packages/trust`.** Solving a graph of millions of edges and parsing
+  whole repos is work Node builtins do badly. It is its own cargo workspace with its own
+  `Cargo.lock`, tested by `cargo test`, and nothing in `npm test`, `npm run verify`, CI or deploy
+  needs cargo. Its outputs are gitignored like the scraper's.
 - **The site URL is committed configuration, not environment.** Otherwise two people
   building the same episode would commit different pages and `verify` could not tell.
 - **Subagents make the episode; a person approves it.** See "The weekly pipeline".

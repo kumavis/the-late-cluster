@@ -1,0 +1,425 @@
+//! `trust solve` and `trust frontier`: monthly local-trust matrices from the event log,
+//! solved with EigenTrust from the seeds.
+
+use crate::config::Config;
+use crate::ids::AccountList;
+use crate::log::{Event, Kind, Log};
+use crate::time::Month;
+use anyhow::{Context, Result, bail};
+use eigentrust::{Edge, MultiSolution, Options, Transposed, per_seed, solve, solve_multi};
+use rayon::prelude::*;
+use std::collections::{BTreeSet, VecDeque};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// Who is in, who is out, and who the seeds are, as dense ids.
+pub struct Population {
+    /// DIDs by id: the log's accounts, then seeds the log has not seen.
+    pub dids: Vec<String>,
+    pub excluded: Vec<bool>,
+    pub fetched: Vec<bool>,
+    /// Can still be fetched: no settled row in repos.tsv.
+    pub fetchable: Vec<bool>,
+    pub seeds: Vec<u32>,
+    pub notes: Vec<String>,
+}
+
+impl Population {
+    pub fn new(log: &Log, seeds: &AccountList, exclude: &AccountList) -> Result<Population> {
+        let mut dids: Vec<String> = (0..log.accounts.end()).map(|i| log.accounts.name(i).unwrap().to_string()).collect();
+        let mut notes = vec![];
+        let ex_dids = exclude.did_set();
+        let ex_handles: BTreeSet<&str> = exclude.handles.iter().map(String::as_str).collect();
+        let excluded_did = |d: &str| {
+            ex_dids.contains(d)
+                || log.repos.get(d).is_some_and(|r| {
+                    matches!(r.status.as_str(), "excluded-label" | "excluded")
+                        || (!r.handle.is_empty() && ex_handles.contains(r.handle.as_str()))
+                })
+        };
+        let unmatched_handles = exclude.handles.iter().filter(|h| !log.repos.values().any(|r| &r.handle == *h)).count();
+        if unmatched_handles > 0 {
+            notes.push(format!(
+                "{unmatched_handles} excluded handle(s) match no fetched account; only DIDs are matched elsewhere (prefer DIDs)"
+            ));
+        }
+        let mut seed_ids = vec![];
+        let mut seeds_excluded = 0;
+        for s in &seeds.dids {
+            if excluded_did(s) {
+                seeds_excluded += 1;
+                continue;
+            }
+            let id = match log.accounts.get(s) {
+                Some(id) => id,
+                None => {
+                    notes.push(format!("seed {s} is not in the log yet (no data: all its mass returns to the seeds)"));
+                    dids.push(s.clone());
+                    (dids.len() - 1) as u32
+                }
+            };
+            if !seed_ids.contains(&id) {
+                seed_ids.push(id);
+            }
+        }
+        if seeds_excluded > 0 {
+            notes.push(format!("{seeds_excluded} seed(s) dropped: excluded"));
+        }
+        if !seeds.handles.is_empty() {
+            notes.push(format!("{} seed handle(s) ignored: seeds are by DID", seeds.handles.len()));
+        }
+        if seed_ids.is_empty() {
+            bail!("no seeds left (give --seeds a file of DIDs)");
+        }
+        let excluded: Vec<bool> = dids.par_iter().map(|d| excluded_did(d)).collect();
+        let fetched: Vec<bool> = dids.iter().map(|d| log.repos.get(d).is_some_and(|r| r.fetched())).collect();
+        let fetchable: Vec<bool> = dids.iter().map(|d| !log.repos.get(d).is_some_and(|r| r.settled())).collect();
+        Ok(Population { dids, excluded, fetched, fetchable, seeds: seed_ids, notes })
+    }
+
+    pub fn n(&self) -> usize {
+        self.dids.len()
+    }
+
+    pub fn pre_trust(&self) -> Vec<f64> {
+        let mut p = vec![0.0; self.n()];
+        for &s in &self.seeds {
+            p[s as usize] = 1.0;
+        }
+        p
+    }
+
+    /// Σ trust on accounts whose own repo is not in the log.
+    pub fn unfetched_share(&self, t: &[f64]) -> f64 {
+        t.iter().zip(&self.fetched).filter(|(_, f)| !**f).map(|(x, _)| x).sum()
+    }
+}
+
+fn kind_weight(cfg: &Config, k: Kind) -> f64 {
+    let w = &cfg.weights;
+    match k {
+        Kind::Reply => w.reply,
+        Kind::Quote => w.quote,
+        Kind::Repost => w.repost,
+        Kind::Like => w.like,
+        Kind::Mention => w.mention,
+        Kind::Follow => w.follow,
+    }
+}
+
+/// Walks the log's months in order and yields each month's matrix.
+pub struct MonthlyGraphs<'a> {
+    cfg: &'a Config,
+    log: &'a Log,
+    pop: &'a Population,
+    months: Vec<Month>,
+    /// Index into `months` of the next month to load.
+    next: usize,
+    /// (src << 32 | dst) of every follow so far, sorted and unique.
+    follows: Vec<u64>,
+    recent: VecDeque<(Month, Vec<Event>)>,
+    pub likes_ignored: u64,
+}
+
+pub struct MonthGraph {
+    pub month: Month,
+    pub matrix: Transposed,
+    pub follow_edges: usize,
+    pub interaction_pairs: usize,
+    pub events_in_window: usize,
+}
+
+impl<'a> MonthlyGraphs<'a> {
+    pub fn new(cfg: &'a Config, log: &'a Log, pop: &'a Population) -> Result<Self> {
+        Ok(MonthlyGraphs { cfg, log, pop, months: log.months()?, next: 0, follows: vec![], recent: VecDeque::new(), likes_ignored: 0 })
+    }
+
+    pub fn log_months(&self) -> &[Month] {
+        &self.months
+    }
+
+    fn keep(&self, e: &Event) -> bool {
+        e.src != e.dst && !self.pop.excluded[e.src as usize] && !self.pop.excluded[e.dst as usize]
+    }
+
+    /// Load every log month up to and including `m`.
+    fn advance_to(&mut self, m: Month) -> Result<()> {
+        while self.next < self.months.len() && self.months[self.next] <= m {
+            let month = self.months[self.next];
+            self.next += 1;
+            let events = self.log.read_events(month).with_context(|| format!("reading events for {month}"))?;
+            let mut rest = Vec::with_capacity(events.len());
+            let mut added = false;
+            for e in events {
+                if (e.src as usize) >= self.pop.n() || (e.dst as usize) >= self.pop.n() {
+                    bail!("{month}: an event names account {} beyond accounts.tsv", e.src.max(e.dst));
+                }
+                match e.kind {
+                    Kind::Follow => {
+                        if self.keep(&e) {
+                            self.follows.push((e.src as u64) << 32 | e.dst as u64);
+                            added = true;
+                        }
+                    }
+                    Kind::Like if !self.cfg.likes.enabled => self.likes_ignored += 1,
+                    _ => {
+                        if self.keep(&e) {
+                            rest.push(e)
+                        }
+                    }
+                }
+            }
+            if added {
+                self.follows.par_sort_unstable();
+                self.follows.dedup();
+            }
+            self.recent.push_back((month, rest));
+        }
+        Ok(())
+    }
+
+    /// The matrix for month `m`. Months must be asked for in ascending order.
+    pub fn month(&mut self, m: Month) -> Result<MonthGraph> {
+        self.advance_to(m)?;
+        let end = m.end();
+        let window = (self.cfg.time.window_days * 86_400.0) as i64;
+        let start = end - window;
+        while self.recent.front().is_some_and(|(mm, _)| mm.end() <= start) {
+            self.recent.pop_front();
+        }
+        let half_life = self.cfg.time.half_life_days * 86_400.0;
+        let mut decayed: Vec<(u64, f64)> = self
+            .recent
+            .iter()
+            .flat_map(|(_, v)| v.iter())
+            .filter(|e| (e.time as i64) >= start && (e.time as i64) < end)
+            .map(|e| {
+                ((e.src as u64) << 32 | e.dst as u64, kind_weight(self.cfg, e.kind) * (-((end - e.time as i64) as f64) / half_life).exp2())
+            })
+            .collect();
+        let events_in_window = decayed.len();
+        // The weight is part of the key so sums are taken in one fixed order.
+        decayed.par_sort_unstable_by_key(|&(k, w)| (k, w.to_bits()));
+        let mut pairs: Vec<(u64, f64)> = Vec::new();
+        for (k, w) in decayed {
+            match pairs.last_mut() {
+                Some((pk, s)) if *pk == k => *s += w,
+                _ => pairs.push((k, w)),
+            }
+        }
+        let wf = self.cfg.weights.follow;
+        let follows_before_end = &self.follows; // every loaded follow is dated before `end`
+        let mut edges: Vec<Edge> = Vec::with_capacity(pairs.len() + follows_before_end.len());
+        edges.extend(pairs.iter().map(|&(k, s)| Edge::new((k >> 32) as u32, k as u32, (1.0 + s).ln())));
+        if wf > 0.0 {
+            edges.extend(follows_before_end.iter().map(|&k| Edge::new((k >> 32) as u32, k as u32, wf)));
+        }
+        let matrix = Transposed::from_edges(self.pop.n(), edges).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(MonthGraph { month: m, matrix, follow_edges: follows_before_end.len(), interaction_pairs: pairs.len(), events_in_window })
+    }
+}
+
+pub fn options(cfg: &Config) -> Options {
+    Options { restart: cfg.solve.restart, tolerance: cfg.solve.tolerance, max_iterations: cfg.solve.max_iterations }
+}
+
+pub enum Months {
+    One(Month),
+    All,
+    Latest,
+}
+
+pub struct SolveArgs {
+    pub seeds: AccountList,
+    pub exclude: AccountList,
+    pub months: Months,
+    pub per_seed: bool,
+    pub top: usize,
+}
+
+fn trust_dir(log: &Log) -> PathBuf {
+    log.dir.join("trust")
+}
+
+fn write_bin(path: &PathBuf, t: &[f64]) -> Result<()> {
+    let mut bytes = Vec::with_capacity(t.len() * 8);
+    for x in t {
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
+}
+
+fn read_bin(path: &PathBuf) -> Option<Vec<f64>> {
+    let b = std::fs::read(path).ok()?;
+    if b.len() % 8 != 0 {
+        return None;
+    }
+    Some(b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect())
+}
+
+/// The highest-trust accounts that are not excluded, best first.
+pub fn ranked(pop: &Population, t: &[f64], top: usize, filter: impl Fn(usize) -> bool + Sync) -> Vec<usize> {
+    let mut ids: Vec<usize> = (0..pop.n()).into_par_iter().filter(|&i| !pop.excluded[i] && t[i] > 0.0 && filter(i)).collect();
+    ids.par_sort_unstable_by(|&a, &b| t[b].total_cmp(&t[a]).then(pop.dids[a].cmp(&pop.dids[b])));
+    ids.truncate(top);
+    ids
+}
+
+fn write_top(path: &PathBuf, log: &Log, pop: &Population, t: &[f64], top: usize) -> Result<()> {
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    writeln!(out, "rank\tdid\thandle\ttrust\tfetched\tseed")?;
+    for (r, i) in ranked(pop, t, top, |_| true).into_iter().enumerate() {
+        let handle = log.repos.get(&pop.dids[i]).map(|x| x.handle.as_str()).filter(|h| !h.is_empty()).unwrap_or("-");
+        let seed = pop.seeds.contains(&(i as u32));
+        writeln!(
+            out,
+            "{}\t{}\t{handle}\t{:.6e}\t{}\t{}",
+            r + 1,
+            pop.dids[i],
+            t[i],
+            if pop.fetched[i] { "yes" } else { "no" },
+            if seed { "yes" } else { "-" }
+        )?;
+    }
+    Ok(())
+}
+
+fn write_per_seed(path: &PathBuf, pop: &Population, t: &[f64], parts: &[f64], top: usize) -> Result<()> {
+    let k = pop.seeds.len();
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    write!(out, "did\ttrust")?;
+    for &s in &pop.seeds {
+        write!(out, "\t{}", pop.dids[s as usize])?;
+    }
+    writeln!(out)?;
+    for i in ranked(pop, t, top, |_| true) {
+        write!(out, "{}\t{:.6e}", pop.dids[i], t[i])?;
+        let row = &parts[i * k..(i + 1) * k];
+        let total: f64 = row.iter().sum();
+        for x in row {
+            write!(out, "\t{:.4}", if total > 0.0 { x / total } else { 0.0 })?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+/// Solve the chosen months, write their outputs, and print a line per month.
+pub fn run(cfg: &Config, log: &Log, args: &SolveArgs) -> Result<()> {
+    let pop = Population::new(log, &args.seeds, &args.exclude)?;
+    for n in &pop.notes {
+        eprintln!("solve: {n}");
+    }
+    let mut graphs = MonthlyGraphs::new(cfg, log, &pop)?;
+    let log_months = graphs.log_months().to_vec();
+    let (Some(&first), Some(&last)) = (log_months.first(), log_months.last()) else {
+        bail!("{}: the log has no events", log.dir.display())
+    };
+    let targets: Vec<Month> = match args.months {
+        Months::One(m) => vec![m],
+        Months::Latest => vec![last],
+        Months::All => {
+            // From the first month with an interaction: undatable follows sit in 1970-01.
+            let mut m = first;
+            for &lm in &log_months {
+                if log.read_events(lm)?.iter().any(|e| e.kind != Kind::Follow) {
+                    m = lm;
+                    break;
+                }
+            }
+            let mut v = vec![];
+            while m <= last {
+                v.push(m);
+                m = m.next();
+            }
+            v
+        }
+    };
+    let dir = trust_dir(log);
+    std::fs::create_dir_all(&dir)?;
+    let opts = options(cfg);
+    let p = pre_trust_checked(&pop)?;
+    let mut warm: Option<Vec<f64>> = match args.months {
+        Months::All => None,
+        _ => read_bin(&dir.join(format!("{}.bin", targets[0].prev()))).filter(|w| w.len() <= pop.n() && w.iter().sum::<f64>() > 0.0).map(
+            |mut w| {
+                w.resize(pop.n(), 0.0);
+                w
+            },
+        ),
+    };
+    let mut warm_multi: Option<Vec<f64>> = None;
+    for m in targets {
+        let started = Instant::now();
+        let g = graphs.month(m)?;
+        let s = solve(&g.matrix, &p, &opts, warm.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let unfetched = pop.unfetched_share(&s.t);
+        write_bin(&dir.join(format!("{m}.bin")), &s.t)?;
+        write_top(&dir.join(format!("{m}.tsv")), log, &pop, &s.t, args.top)?;
+        let mut extra = String::new();
+        if args.per_seed {
+            let k = pop.seeds.len();
+            let mut ps = vec![0.0; pop.n() * k];
+            for (c, &seed) in pop.seeds.iter().enumerate() {
+                ps[seed as usize * k + c] = 1.0;
+            }
+            let multi: MultiSolution = solve_multi(&g.matrix, &ps, k, &opts, warm_multi.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let parts = per_seed(&g.matrix, &multi, opts.restart);
+            write_per_seed(&dir.join(format!("{m}.per-seed.tsv")), &pop, &s.t, &parts, args.top)?;
+            extra = format!(", per seed {} iterations", multi.iterations);
+            warm_multi = Some(multi.t);
+        }
+        println!(
+            "{m}: {} accounts, {} edges ({} follows, {} interaction pairs from {} events), {} iterations{} (residual {:.1e}){extra}, unfetched share {:.1}%, {:.2}s",
+            pop.n(),
+            g.matrix.nnz(),
+            g.follow_edges,
+            g.interaction_pairs,
+            g.events_in_window,
+            s.iterations,
+            if s.converged { "" } else { ", NOT converged" },
+            s.residual,
+            100.0 * unfetched,
+            started.elapsed().as_secs_f64()
+        );
+        warm = Some(s.t);
+    }
+    if graphs.likes_ignored > 0 {
+        eprintln!("solve: {} like events in the log were ignored (likes.enabled is false)", graphs.likes_ignored);
+    }
+    println!("-> {}", dir.display());
+    Ok(())
+}
+
+fn pre_trust_checked(pop: &Population) -> Result<Vec<f64>> {
+    let p = pop.pre_trust();
+    if p.iter().sum::<f64>() <= 0.0 {
+        bail!("no seeds");
+    }
+    Ok(p)
+}
+
+pub struct FrontierArgs {
+    pub seeds: AccountList,
+    pub exclude: AccountList,
+    pub month: Option<Month>,
+    pub top: usize,
+}
+
+/// The highest-trust accounts whose repos are not in the log yet. Returns (DIDs, unfetched
+/// share, month).
+pub fn frontier(cfg: &Config, log: &Log, args: &FrontierArgs) -> Result<(Vec<String>, f64, Month)> {
+    let pop = Population::new(log, &args.seeds, &args.exclude)?;
+    for n in &pop.notes {
+        eprintln!("frontier: {n}");
+    }
+    let mut graphs = MonthlyGraphs::new(cfg, log, &pop)?;
+    let Some(&last) = graphs.log_months().last() else { bail!("{}: the log has no events", log.dir.display()) };
+    let m = args.month.unwrap_or(last);
+    let g = graphs.month(m)?;
+    let s = solve(&g.matrix, &pre_trust_checked(&pop)?, &options(cfg), None).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let share = pop.unfetched_share(&s.t);
+    let ids = ranked(&pop, &s.t, args.top, |i| pop.fetchable[i]);
+    Ok((ids.into_iter().map(|i| pop.dids[i].clone()).collect(), share, m))
+}

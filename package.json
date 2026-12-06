@@ -30,6 +30,7 @@
     "lookup": "node packages/scraper/bin/lookup.mjs",
     "media": "node packages/scraper/bin/media.mjs",
     "sources": "node packages/scraper/bin/sources.mjs",
+    "trust": "cargo run --release --quiet --manifest-path packages/trust/Cargo.toml --bin trust --",
     "bot": "node --env-file-if-exists=.secrets packages/bot/bin/bot.mjs",
     "produce": "node --env-file-if-exists=.secrets packages/writers-room/bin/produce.mjs",
     "terraform": "node --env-file-if-exists=.secrets scripts/terraform.mjs",

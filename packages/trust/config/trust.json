@@ -1,0 +1,52 @@
+{
+  "$comment": "The trust package's settings: how a month's local trust is weighted, how it is solved, and how repos are fetched. See packages/trust/README.md 'Config'. Paths are relative to this file's folder.",
+  "weights": {
+    "$comment": "Raw weight i->j for month M = follow * [i follows j, created before the end of M] + ln(1 + sum over i's events towards j of kind * 2^(-age / halfLifeDays)), for events in the windowDays before the end of M, age measured from the end of M. Each row is then normalised by its sum.",
+    "reply": 3,
+    "quote": 3,
+    "repost": 2,
+    "like": 1,
+    "mention": 1,
+    "follow": 2
+  },
+  "time": {
+    "$comment": "windowDays: how far back from the end of a month events count. halfLifeDays: an event this old counts half. Follows are not windowed: a follow counts from its creation until it is deleted, and the repo only holds the ones still standing.",
+    "windowDays": 90,
+    "halfLifeDays": 30
+  },
+  "likes": {
+    "$comment": "On by the owner's ruling of 6 December 2026: likes are public records and the show may read them to decide where it looks. Who liked what is computed with and never committed, quoted or shown. When false, fetch and extract skip like records while parsing (no like event is written) and solve ignores any like event already in a log; only the number of like records in a repo is counted.",
+    "enabled": true
+  },
+  "solve": {
+    "$comment": "restart: the restart weight a in t' = (1-a)(C^T t + d p) + a p. Stops when the L1 change is under tolerance, or after maxIterations. top: rows written to trust/<month>.tsv and per-seed.tsv.",
+    "restart": 0.15,
+    "tolerance": 1e-9,
+    "maxIterations": 200,
+    "top": 1000
+  },
+  "frontier": {
+    "$comment": "top: how many unfetched accounts frontier lists. stopShare: the adaptive crawl stops once the trust on unfetched accounts is under this share.",
+    "top": 200,
+    "stopShare": 0.05
+  },
+  "fetch": {
+    "$comment": "Politeness, copied from the scraper (packages/scraper/config/client.json): a generic User-Agent (never a project, show or person name; SCRAPER_USER_AGENT overrides it), read-only and unauthenticated, at most perHostConcurrency requests in flight per host, at least minIntervalMs between request starts on a host, retries on 429, 5xx and network errors honouring retry-after. maxRepos is a hard budget per run (20: the pilot). maxRepoBytes is the per-repo ceiling: a bigger repo is abandoned mid-download and recorded as too-big. memLimitMb: a CAR bigger than this in memory spills to a temporary store under <out>/.tmp/. lookbackDays: events and posts older than this are not kept (a year plus the 90-day window); follows are always kept.",
+    "userAgent": "weekly-digest-scraper/0.1",
+    "plcDirectory": "https://plc.directory",
+    "concurrency": 4,
+    "perHostConcurrency": 2,
+    "minIntervalMs": 150,
+    "maxRetries": 5,
+    "backoffBaseMs": 1000,
+    "timeoutMs": 120000,
+    "maxRepos": 20,
+    "maxRepoBytes": 268435456,
+    "memLimitMb": 256,
+    "lookbackDays": 455
+  },
+  "optOut": {
+    "$comment": "The scraper's opt-out list, always applied: an account on it is never fetched or extracted, and is removed as a row and a column before anything is solved. DIDs match directly; a handle matches an account whose DID document named it when it was fetched.",
+    "path": "../../scraper/config/optout.json"
+  }
+}
