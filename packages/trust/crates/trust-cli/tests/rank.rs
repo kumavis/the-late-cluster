@@ -1111,3 +1111,292 @@ fn empty_episodes_count_by_default_and_can_be_skipped() {
         trust(&["rank", "--dir", w.l(), "--seeds", &w.seeds, "--month", "2026-03", "--no-featured", "--skip-empty-episodes"]);
     assert_eq!(code, 2, "{err}");
 }
+
+// --- --all-months: every month ranked as its own window ---------------------------------------
+
+/// A TSV's rows for one month, without the columns that number rows across the file.
+fn month_rows(rows: &Rows, month: &str) -> Vec<BTreeMap<String, String>> {
+    rows.iter()
+        .filter(|r| r["month"] == month)
+        .map(|r| r.iter().filter(|(k, _)| *k != "rank" && *k != "monthRank").map(|(k, v)| (k.clone(), v.clone())).collect())
+        .collect()
+}
+
+/// A single window's rows without `rank`.
+fn without_rank(rows: &Rows) -> Vec<BTreeMap<String, String>> {
+    rows.iter().map(|r| r.iter().filter(|(k, _)| *k != "rank").map(|(k, v)| (k.clone(), v.clone())).collect()).collect()
+}
+
+/// The base world, with Y liking both of V's posts in March: V roots a thread in February (v1,
+/// S's repost) and two in March (v1 again, U's like, and v2). With the cluster S and U alone and
+/// a floor of one cluster account, V, W and X are outside, so the outside ranking spans both
+/// months too.
+fn two_month_world(name: &str) -> (World, String, String) {
+    let w = World::new(name);
+    let y = "did:plc:yyyyyyyyyyyyyyyyyyyyyyyy";
+    let mut ry = Repo::new(y);
+    ry.add("app.bsky.feed.like", "l1", like(&uri(V, "v1"), "2026-03-13T00:00:00Z"));
+    ry.add("app.bsky.feed.like", "l2", like(&uri(V, "v2"), "2026-03-13T00:00:00Z"));
+    extract(&w.dir, &w.log, &ry);
+    let members = w.dir.join("members.txt");
+    std::fs::write(&members, format!("{U}\n")).unwrap();
+    let cfg = config_with(&w, "trust-2m.json", |v| {
+        v["rank"]["outside"]["minMemberActors"] = 1.into();
+        v["rank"]["outside"]["maxPerAuthor"] = 1.into();
+    });
+    let m = members.to_str().unwrap().to_string();
+    (w, m, cfg)
+}
+
+#[test]
+fn all_months_ranks_each_month_exactly_as_a_single_month_run() {
+    let (w, members, cfg) = two_month_world("rank-all-equals-month");
+    let common = ["--members", &members, "--config", &cfg, "--max-per-author", "1"];
+    w.rank(&[&common[..], &["--all-months", "--per-month", "50", "--label", "all"]].concat());
+    for m in ["2026-02", "2026-03"] {
+        w.rank(&[&common[..], &["--month", m, "--top", "50", "--label", m]].concat());
+    }
+    let all = w.log.join("rank/all");
+    for f in ["posts.tsv", "threads.tsv", "outside.tsv", "outside-threads.tsv"] {
+        let whole = tsv(&all.join(f));
+        // Ranks across the file run on without a gap, ranked by score; monthRank is each row's
+        // place in its own month.
+        assert_eq!(
+            whole.iter().map(|r| r["rank"].clone()).collect::<Vec<_>>(),
+            (1..=whole.len()).map(|i| i.to_string()).collect::<Vec<_>>()
+        );
+        let scores: Vec<f64> = whole.iter().map(|r| r["score"].parse().unwrap()).collect();
+        assert!(scores.windows(2).all(|p| p[0] >= p[1]), "{f}: {scores:?}");
+        let mut months_seen = 0;
+        for m in ["2026-02", "2026-03"] {
+            let single = tsv(&w.log.join(format!("rank/{m}/{f}")));
+            assert_eq!(month_rows(&whole, m), without_rank(&single), "{f} {m}: row for row as the single month's run");
+            let month_ranks: Vec<String> = whole.iter().filter(|r| r["month"] == m).map(|r| r["monthRank"].clone()).collect();
+            assert_eq!(
+                month_ranks,
+                single.iter().map(|r| r["rank"].clone()).collect::<Vec<_>>(),
+                "{f} {m}: monthRank is the single run's rank"
+            );
+            months_seen += usize::from(!single.is_empty());
+        }
+        assert_eq!(
+            whole.len(),
+            ["2026-02", "2026-03"].iter().map(|m| tsv(&w.log.join(format!("rank/{m}/{f}"))).len()).sum::<usize>(),
+            "{f}"
+        );
+        assert!(months_seen == 2 || f.starts_with("outside"), "{f}: both months hold rows");
+    }
+
+    // The author cap is per month: V holds one thread in February and one in March.
+    let threads = tsv(&all.join("threads.tsv"));
+    let v_in = |m: &str| threads.iter().filter(|t| t["author"] == V && t["month"] == m).count();
+    assert_eq!((v_in("2026-02"), v_in("2026-03")), (1, 1));
+    let outside = tsv(&all.join("outside.tsv"));
+    assert_eq!(outside.iter().filter(|r| r["author"] == V && r["month"] == "2026-02").count(), 1);
+    assert_eq!(outside.iter().filter(|r| r["author"] == V && r["month"] == "2026-03").count(), 1, "the outside cap is per month too");
+
+    // rank.json: byMonth holds every month's own counts, the single runs' counts exactly; the
+    // year's counts are their sums.
+    let meta_all = meta(&all);
+    let by = meta_all["byMonth"].as_array().unwrap();
+    assert_eq!(by.iter().map(|b| b["month"].as_str().unwrap()).collect::<Vec<_>>(), vec!["2026-02", "2026-03"]);
+    for (b, m) in by.iter().zip(["2026-02", "2026-03"]) {
+        let single = meta(&w.log.join(format!("rank/{m}")));
+        for k in [
+            "postsScored",
+            "postsWritten",
+            "threadsScored",
+            "threadsOverAuthorCap",
+            "threadsWritten",
+            "threadAuthorsWritten",
+            "actionsCounted",
+        ] {
+            assert_eq!(b[k], single["counts"][k], "{m} {k}");
+        }
+        assert_eq!(b["actionsInWindow"], single["counts"]["actionsInWindow"], "{m}");
+        for k in [
+            "postsScored",
+            "postsWritten",
+            "postsOverAuthorCap",
+            "threadsScored",
+            "threadsWritten",
+            "threadsOverAuthorCap",
+            "actionsCounted",
+        ] {
+            assert_eq!(b["outside"][k], single["outside"]["counts"][k], "{m} outside {k}");
+        }
+        assert_eq!(b["outside"]["authorsWritten"], single["outside"]["counts"]["authorsWritten"], "{m}");
+    }
+    let sum = |k: &str| by.iter().map(|b| b[k].as_u64().unwrap()).sum::<u64>();
+    for k in ["postsScored", "postsWritten", "threadsScored", "threadsOverAuthorCap", "threadsWritten", "actionsCounted", "actionsInWindow"]
+    {
+        assert_eq!(meta_all["counts"][k].as_u64().unwrap(), sum(k), "{k}");
+    }
+    assert_eq!(meta_all["counts"]["threadsOverAuthorCap"], 1, "V's second March thread");
+    assert!(meta_all["counts"]["note"].as_str().unwrap().contains("each month"));
+    let osum = |k: &str| by.iter().map(|b| b["outside"][k].as_u64().unwrap()).sum::<u64>();
+    for k in ["postsScored", "postsWritten", "threadsWritten", "postsOverAuthorCap"] {
+        assert_eq!(meta_all["outside"]["counts"][k].as_u64().unwrap(), osum(k), "outside {k}");
+    }
+    assert!(meta(&w.log.join("rank/2026-03")).get("byMonth").is_none(), "a single window has no byMonth");
+
+    // --per-month cuts within the month, after the cap, as --top does for one month.
+    w.rank(&[&common[..], &["--all-months", "--per-month", "1", "--label", "one"]].concat());
+    let one = tsv(&w.log.join("rank/one/threads.tsv"));
+    for m in ["2026-02", "2026-03"] {
+        w.rank(&[&common[..], &["--month", m, "--top", "1", "--label", &format!("{m}-one")]].concat());
+        assert_eq!(month_rows(&one, m), without_rank(&tsv(&w.log.join(format!("rank/{m}-one/threads.tsv")))), "{m}");
+    }
+}
+
+fn trust_now(now: &str, args: &[&str]) -> (i32, String, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_trust")).env("TRUST_NOW", now).args(args).output().unwrap();
+    (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string())
+}
+
+#[test]
+fn featured_as_of_now_dampens_every_month_by_todays_ledger() {
+    let w = World::new("rank-featured-now");
+    // V was a guest in November 2026, long after the log's months (February and March).
+    let tracker = small_ledger(&w, "ledger-now", &[("e1", "2026-11-20")], &[(V, &["e1"])]);
+    let cfg = featured_config(&w, "trust-now.json", &tracker, |_| {});
+    let base = ["rank", "--dir", w.l(), "--seeds", &w.seeds, "--exclude", &w.ex_z, "--config", &cfg];
+    let now = "2026-12-06T00:00:00Z";
+    let run = |extra: &[&str]| {
+        let (code, out, err) = trust_now(now, &[&base[..], extra].concat());
+        assert_eq!(code, 0, "{out}\n{err}");
+    };
+    let v1 = uri(V, "v1");
+
+    // window (the default): as of each month's end, November's guest is nobody in March.
+    run(&["--all-months", "--label", "window"]);
+    let p = tsv(&w.log.join("rank/window/posts.tsv"));
+    assert_eq!(factor_in_month(&p, "uri", &v1, "2026-03"), "1");
+    let fm = &meta(&w.log.join("rank/window"))["featured"];
+    assert_eq!((fm["asOfMode"].as_str(), fm["asOfModeFrom"].as_str()), (Some("window"), Some("rank.featured.asOf")));
+    assert_eq!(fm["perMonth"], true);
+
+    // now: the ledger as it stands today, in every month.
+    run(&["--all-months", "--featured-as-of", "now", "--label", "now"]);
+    let dir = w.log.join("rank/now");
+    let p = tsv(&dir.join("posts.tsv"));
+    assert_eq!(factor_in_month(&p, "uri", &v1, "2026-03"), "0.5", "dampened in March by a November episode");
+    assert_eq!(factor_in_month(&p, "uri", &v1, "2026-02"), "0.5");
+    assert_eq!(factor_in_month(&tsv(&dir.join("threads.tsv")), "root", &v1, "2026-03"), "0.5");
+    let fm = &meta(&dir)["featured"];
+    assert_eq!(fm["asOfMode"], "now");
+    assert_eq!(fm["asOfModeFrom"], "--featured-as-of");
+    assert_eq!(fm["asOf"], serde_json::json!({ "time": now }), "the instant, from the injectable clock");
+    assert_eq!(fm["airedEpisodes"], serde_json::json!(["e1"]));
+    assert_eq!(fm["perMonth"], false);
+    assert!(fm.get("byMonth").is_none(), "one ledger for every month");
+    // Deterministic under the same clock.
+    let first = std::fs::read(dir.join("rank.json")).unwrap();
+    run(&["--all-months", "--featured-as-of", "now", "--label", "now"]);
+    assert_eq!(std::fs::read(dir.join("rank.json")).unwrap(), first);
+
+    // A single window too; and from the config.
+    run(&["--month", "2026-03", "--featured-as-of", "now", "--label", "m-now"]);
+    assert_eq!(factor_of(&tsv(&w.log.join("rank/m-now/posts.tsv")), "uri", &v1).2, "0.5");
+    run(&["--month", "2026-03", "--label", "m-window"]);
+    assert_eq!(factor_of(&tsv(&w.log.join("rank/m-window/posts.tsv")), "uri", &v1).2, "1");
+    let cfg_now = featured_config(&w, "trust-now-cfg.json", &tracker, |v| v["rank"]["featured"]["asOf"] = "now".into());
+    let (code, _, err) = trust_now(
+        now,
+        &["rank", "--dir", w.l(), "--seeds", &w.seeds, "--exclude", &w.ex_z, "--config", &cfg_now, "--all-months", "--label", "cfg-now"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read(w.log.join("rank/cfg-now/posts.tsv")).unwrap(), std::fs::read(dir.join("posts.tsv")).unwrap());
+    assert_eq!(meta(&w.log.join("rank/cfg-now"))["featured"]["asOfModeFrom"], "rank.featured.asOf");
+
+    // Refused: --as-of-episode beside now (by flag or by config), --no-featured with it, a bad value.
+    let refused = |extra: &[&str], c: &str| {
+        let (code, _, err) =
+            trust_now(now, &[&["rank", "--dir", w.l(), "--seeds", &w.seeds, "--month", "2026-03", "--config", c][..], extra].concat());
+        assert_eq!(code, 2, "{extra:?}: {err}");
+        err
+    };
+    assert!(refused(&["--featured-as-of", "now", "--as-of-episode", "e1"], &cfg).contains("--as-of-episode"));
+    assert!(refused(&["--as-of-episode", "e1"], &cfg_now).contains("--featured-as-of window"));
+    refused(&["--no-featured", "--featured-as-of", "now"], &cfg);
+    assert!(refused(&["--featured-as-of", "today"], &cfg).contains("window or now"));
+    let (code, _, err) = trust_now(
+        now,
+        &[
+            "rank",
+            "--dir",
+            w.l(),
+            "--seeds",
+            &w.seeds,
+            "--month",
+            "2026-03",
+            "--config",
+            &cfg_now,
+            "--featured-as-of",
+            "window",
+            "--as-of-episode",
+            "e1",
+            "--label",
+            "e1",
+        ],
+    );
+    assert_eq!(code, 0, "--featured-as-of window lifts the config's now for --as-of-episode: {err}");
+    // A bad value in the config is refused when it is read.
+    let cfg_bad = featured_config(&w, "trust-bad.json", &tracker, |v| v["rank"]["featured"]["asOf"] = "later".into());
+    let (code, _, _) = trust_now(now, &["rank", "--dir", w.l(), "--seeds", &w.seeds, "--month", "2026-03", "--config", &cfg_bad]);
+    assert_eq!(code, 1);
+}
+
+#[test]
+fn skip_empty_episodes_works_with_featured_as_of_now() {
+    let w = World::new("rank-featured-now-empty");
+    // Three November episodes; the middle one featured nobody. V in e1, W in e3.
+    let eps = [("e1", "2026-11-01"), ("e2", "2026-11-15"), ("e3", "2026-11-29")];
+    let tracker = small_ledger(&w, "ledger-now-empty", &eps, &[(V, &["e1"]), (W, &["e3"])]);
+    let cfg = featured_config(&w, "trust-ne.json", &tracker, |_| {});
+    let base =
+        ["rank", "--dir", w.l(), "--seeds", &w.seeds, "--exclude", &w.ex_z, "--config", &cfg, "--all-months", "--featured-as-of", "now"];
+    let (code, _, err) = trust_now("2026-12-06", &[&base[..], &["--label", "count"]].concat());
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = trust_now("2026-12-06", &[&base[..], &["--label", "skip", "--skip-empty-episodes"]].concat());
+    assert_eq!(code, 0, "{err}");
+    let count = tsv(&w.log.join("rank/count/posts.tsv"));
+    let skip = tsv(&w.log.join("rank/skip/posts.tsv"));
+    let v1 = uri(V, "v1");
+    for m in ["2026-02", "2026-03"] {
+        assert_eq!(factor_in_month(&count, "uri", &v1, m), "0.875", "{m}: e2 counts, V three back");
+        assert_eq!(factor_in_month(&skip, "uri", &v1, m), "0.75", "{m}: e2 skipped, V two back");
+    }
+    assert_eq!(factor_in_month(&skip, "uri", &uri(W, "w1"), "2026-03"), "0.5");
+    let fm = &meta(&w.log.join("rank/skip"))["featured"];
+    assert_eq!(fm["emptyEpisodesSkipped"], serde_json::json!(["e2"]));
+    assert_eq!(fm["asOfMode"], "now");
+    assert_eq!(fm["asOf"]["time"], "2026-12-06T00:00:00Z");
+}
+
+#[test]
+fn rank_json_says_which_months_have_a_shortened_trust_window() {
+    let w = World::new("rank-trust-window");
+    // The log's first interaction is S's repost on 15 February; trust looks back 90 days.
+    w.rank(&["--all-months", "--label", "all"]);
+    let m = meta(&w.log.join("rank/all"));
+    let tw = &m["trustWindow"];
+    assert_eq!(tw["windowDays"], 90.0);
+    assert_eq!(tw["logStarts"], "2026-02-15T00:00:00Z");
+    assert_eq!(
+        tw["shortened"],
+        serde_json::json!([{ "month": "2026-02", "days": 14.0 }, { "month": "2026-03", "days": 45.0 }]),
+        "February's trust rests on 14 days, March's on 45"
+    );
+    let by = m["byMonth"].as_array().unwrap();
+    assert_eq!((by[0]["trustWindowDays"].as_f64(), by[0]["trustWindowShortened"].as_bool()), (Some(14.0), Some(true)));
+    // A 20-day trust window is whole by March.
+    let cfg = config_with(&w, "trust-20.json", |v| v["time"]["windowDays"] = 20.into());
+    w.rank(&["--all-months", "--config", &cfg, "--label", "short"]);
+    let m = meta(&w.log.join("rank/short"));
+    assert_eq!(m["trustWindow"]["shortened"], serde_json::json!([{ "month": "2026-02", "days": 14.0 }]));
+    assert_eq!((m["byMonth"][1]["trustWindowDays"].as_f64(), m["byMonth"][1]["trustWindowShortened"].as_bool()), (Some(20.0), Some(false)));
+    // One window says the same of its months.
+    w.rank(&["--month", "2026-03", "--label", "mar"]);
+    assert_eq!(meta(&w.log.join("rank/mar"))["trustWindow"]["shortened"], serde_json::json!([{ "month": "2026-03", "days": 45.0 }]));
+}

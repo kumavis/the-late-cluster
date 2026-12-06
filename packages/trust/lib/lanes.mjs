@@ -420,14 +420,24 @@ export function featuredRule(f, { when = 'this window', month = null } = {}) {
   if (!f?.enabled) return ''
   const m = month && f.byMonth ? f.byMonth[month] : null
   const by = (m ?? f).byFactor ?? []
-  const asOf = (m ?? f).asOf?.episode ? `as if ${(m ?? f).asOf.episode} were the latest aired episode` : `as of ${String((m ?? f).asOf?.time ?? '').slice(0, 10) || 'the end of the window'}`
-  const stale = month && f.enabled && !f.byMonth
+  const now = f.asOfMode === 'now'
+  const day = String((m ?? f).asOf?.time ?? '').slice(0, 10)
+  const asOf = (m ?? f).asOf?.episode
+    ? `as if ${(m ?? f).asOf.episode} were the latest aired episode`
+    : now
+      ? `as of ${day || 'the day the ranking was made'}, the ledger as it stood when the ranking was made (trust rank --featured-as-of now), so every episode aired by then counts${month ? ', in this month as in every other' : ''}`
+      : `as of ${day || 'the end of the window'}`
+  const stale = month && f.enabled && !f.byMonth && !now && !f.asOfMode
     ? ' (this rank was made before the rule was evaluated month by month, so these factors are as of the end of the whole window for every month; run trust rank --all-months again for each month\'s own)'
     : ''
+  // A look back ranked as of each month's end: say why that is not the look back's setting.
+  const lookBack = month && f.byMonth && !now && !(m ?? f).asOf?.episode
+    ? ' (as of the end of this month, so an episode aired later lowers nothing here and today\'s guests count in full; a look back made today is ranked with trust rank --featured-as-of now, which counts every episode aired so far in every month)'
+    : ''
   const skip = f.countEmptyEpisodes === false ? '; aired episodes that featured nobody are not counted' : ''
-  if (!by.length) return ` Accounts the show featured in aired episodes would have the scores of their threads lowered, but none had been featured ${asOf}, so no score ${when} was lowered${stale}.`
+  if (!by.length) return ` Accounts the show featured in aired episodes would have the scores of their threads lowered, but none had been featured ${asOf}, so no score ${when} was lowered${stale}${lookBack}.`
   const parts = by.map((b) => `times ${fmtFactor(b.factor)} for ${kAgo(b.k)} (${plural(b.accounts, 'account')})`)
-  return ` Accounts the show featured recently have the scores of their threads ${when} lowered, ${asOf}: ${parts.join(', ')}; the factor recovers towards 1 with each aired episode since${skip}${stale}. So the ranking leans toward people the show has not had on.`
+  return ` Accounts the show featured recently have the scores of their threads ${when} lowered, ${asOf}: ${parts.join(', ')}; the factor recovers towards 1 with each aired episode since${skip}${stale}${lookBack}. So the ranking leans toward people the show has not had on.`
 }
 
 /** A trust lane as short Markdown: the rule, one line per entry, and what was not listed. */

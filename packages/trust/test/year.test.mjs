@@ -71,8 +71,16 @@ const featuredCols = (head, rows) => {
   return [[...head.slice(0, i), 'rawScore', 'featuredFactor', ...head.slice(i)], rows.map((r) => [...r.slice(0, i), r[i - 1], '1', ...r.slice(i)])]
 }
 
+/** The `monthRank` column `trust rank --all-months` writes: each row's place in its own month. */
+const withMonthRank = ([head, rows]) => {
+  const m = head.indexOf('month')
+  const seen = new Map()
+  return [[...head, 'monthRank'], rows.map((r) => { const i = (seen.get(r[m]) ?? 0) + 1; seen.set(r[m], i); return [...r, String(i)] })]
+}
+
 /** A `trust rank --all-months --members` folder over January and February 2026, and a membership file. */
-function fixtures() {
+function fixtures({ monthRank = true, featured = {} } = {}) {
+  const mr = (x) => (monthRank ? withMonthRank(x) : x)
   const root = mkdtempSync(join(tmpdir(), 'trust-year-'))
   const R = join(root, 'rank')
   mkdirSync(R, { recursive: true })
@@ -83,15 +91,17 @@ function fixtures() {
     seeds: [S, ACTOR], outside: { limits: { minMemberActors: 3, maxPerAuthor: 2, minHops: 0, top: 300 } },
     featured: {
       enabled: true, lastFactor: 0.75, recovery: 0.5, asOf: { time: '2026-03-01T00:00:00Z' }, byFactor: [{ k: 1, factor: 0.75, accounts: 1 }, { k: 2, factor: 0.875, accounts: 2 }],
-      perMonth: true,
-      byMonth: {
+      asOfMode: 'window', perMonth: true,
+      ...featured,
+      byMonth: featured.byMonth === null ? undefined : {
         '2026-01': { asOf: { time: '2026-02-01T00:00:00Z' }, airedEpisodes: [], byFactor: [] },
         '2026-02': { asOf: { time: '2026-03-01T00:00:00Z' }, airedEpisodes: ['e1', 'e2'], byFactor: [{ k: 1, factor: 0.75, accounts: 1 }, { k: 2, factor: 0.875, accounts: 2 }] },
       },
     },
+    trustWindow: { windowDays: 90, logStarts: '2025-12-20T00:00:00Z', shortened: [{ month: '2026-01', days: 43 }] },
   }))
   // Ranked by score over both months, as --all-months writes it; each row carries its month.
-  writeFileSync(join(R, 'threads.tsv'), tsv(...featuredCols(['rank', 'score', 'root', 'author', 'month', 'posts', 'actors', 'root_known', 'memberActors', 'authorHops'], [
+  writeFileSync(join(R, 'threads.tsv'), tsv(...mr(featuredCols(['rank', 'score', 'root', 'author', 'month', 'posts', 'actors', 'root_known', 'memberActors', 'authorHops'], [
     ['1', '9.000000e-2', uri(M1, 'jan1'), M1, '2026-01', '2', '12', '1', '8', '1'],
     ['2', '8.000000e-2', uri(M2, 'long'), M2, '2026-02', '2', '11', '1', '7', '1'],
     ['3', '7.000000e-2', uri(O3, 'x'), O3, '2026-01', '1', '9', '0', '6', '-'],
@@ -102,14 +112,14 @@ function fixtures() {
     ['8', '3.000000e-2', uri(O5, 'l'), O5, '2026-01', '1', '7', '0', '4', '-'],
     ['9', '2.000000e-2', uri(O7, 'gone'), O7, '2026-01', '1', '6', '0', '3', '-'],
     ['10', '1.000000e-2', uri(M1, 'feb2'), M1, '2026-02', '1', '5', '1', '3', '1'],
-  ])))
+  ]))))
   writeFileSync(join(R, 'posts.tsv'), tsv(...featuredCols(['rank', 'score', 'uri', 'author', 'month', 'actors', 'replies', 'quotes', 'reposts', 'likes', 'thread_root', 'text_known'], [
     ['1', '5.000000e-2', uri(M1, 'jan1'), M1, '2026-01', '5', '1', '0', '1', '3', uri(M1, 'jan1'), '1'],
   ])))
-  writeFileSync(join(R, 'outside-threads.tsv'), tsv(...featuredCols(['rank', 'score', 'root', 'author', 'month', 'posts', 'memberActors', 'authorHops', 'authorTrustRank', 'root_known'], [
+  writeFileSync(join(R, 'outside-threads.tsv'), tsv(...mr(featuredCols(['rank', 'score', 'root', 'author', 'month', 'posts', 'memberActors', 'authorHops', 'authorTrustRank', 'root_known'], [
     ['1', '3.000000e-2', uri(O1, 'a'), O1, '2026-01', '1', '5', '2', '40', '1'],
     ['2', '2.000000e-2', uri(O1, 'a'), O1, '2026-02', '1', '4', '2', '40', '1'],
-  ])))
+  ]))))
   writeFileSync(join(R, 'outside.tsv'), tsv(...featuredCols(['rank', 'score', 'uri', 'author', 'month', 'memberActors', 'replies', 'quotes', 'reposts', 'likes', 'thread_root', 'authorHops', 'authorTrustRank', 'text_known'], [
     ['1', '3.000000e-2', uri(O1, 'a'), O1, '2026-01', '5', '1', '0', '1', '3', uri(O1, 'a'), '2', '40', '0'],
   ])))
@@ -347,4 +357,48 @@ test('year: the command line: dry run, a weekly rank refused, bad arguments', as
   const meta = json(join(F.R, 'rank.json'))
   writeFileSync(join(F.R, 'rank.json'), JSON.stringify({ ...meta, window: { kind: 'range', start: 'a', end: 'b' } }))
   await assert.rejects(run(F, { fetchImpl: fakeAppView().fetchImpl, dryRun: true }), /needs trust rank --all-months/)
+})
+
+test('year: monthRank is derivable from the file order; the column, when written, gives the same lanes', async () => {
+  const A = fixtures()
+  const B = fixtures({ monthRank: false })
+  assert.match(readFileSync(join(A.R, 'threads.tsv'), 'utf8').split('\n')[0], /\tmonthRank$/)
+  await run(A, { fetchImpl: fakeAppView().fetchImpl })
+  await run(B, { fetchImpl: fakeAppView().fetchImpl })
+  const strip = (o, root) => JSON.stringify(o).split(root).join('<root>')
+  assert.equal(strip(outputs(A.Y), A.root), strip(outputs(B.Y), B.root))
+})
+
+test('year: year.md says which months have a shortened trust window', async () => {
+  const F = fixtures()
+  await run(F, { fetchImpl: fakeAppView().fetchImpl })
+  const L = join(F.Y, 'lanes')
+  const y = json(join(L, 'year.json'))
+  assert.deepEqual(y.trustWindow, { windowDays: 90, logStarts: '2025-12-20T00:00:00Z', shortened: [{ month: '2026-01', days: 43 }] })
+  assert.deepEqual(y.months.map((m) => [m.month, m.trustWindowDays, m.trustWindowShortened]), [['2026-01', 43, true], ['2026-02', 90, false]])
+  const toc = readFileSync(join(L, 'year.md'), 'utf8')
+  assert.match(toc, /the trust log starts on 2025-12-20, so one month rests on a shortened window: 2026-01 \(43 of 90 days\)\. Their rankings rest on fewer interactions and are thinner/)
+  // --from past the short month: nothing to say but the full window.
+  const G = fixtures()
+  await run(G, { fetchImpl: fakeAppView().fetchImpl, from: '2026-02' })
+  assert.match(readFileSync(join(G.Y, 'lanes', 'year.md'), 'utf8'), /every month's trust rests on the full 90 days/)
+})
+
+test('year: the featured rule says which as-of the rank used, and that the look back uses now', async () => {
+  // As of each month's end (the rank's default): the rule says so, and names the look-back setting.
+  const F = fixtures()
+  await run(F, { fetchImpl: fakeAppView().fetchImpl })
+  const janMd = readFileSync(join(F.Y, 'lanes', '2026-01.trust.md'), 'utf8')
+  assert.match(janMd, /as of the end of this month, so an episode aired later lowers nothing here/)
+  assert.match(janMd, /a look back made today is ranked with trust rank --featured-as-of now/)
+  // As of now: one ledger for every month, said in every month's rule.
+  const N = fixtures({ featured: { asOfMode: 'now', asOfModeFrom: '--featured-as-of', perMonth: false, asOf: { time: '2026-12-06T00:00:00Z' }, byMonth: null } })
+  assert.equal(json(join(N.R, 'rank.json')).featured.byMonth, undefined)
+  await run(N, { fetchImpl: fakeAppView().fetchImpl })
+  for (const m of ['2026-01', '2026-02']) {
+    const md = readFileSync(join(N.Y, 'lanes', `${m}.trust.md`), 'utf8')
+    assert.match(md, /as of 2026-12-06, the ledger as it stood when the ranking was made \(trust rank --featured-as-of now\), so every episode aired by then counts, in this month as in every other: times 0\.75 for the guests of the latest aired episode/)
+    assert.doesNotMatch(md, /made before the rule was evaluated month by month/)
+    assert.doesNotMatch(md, /as of the end of this month/)
+  }
 })

@@ -327,11 +327,15 @@ npm run trust -- crawl --dir data/trust/year --seeds data/trust/year/seeds.txt -
 # 3. Solve every month (rank solves stale months itself; this shows each month's line first).
 npm run trust -- solve --dir data/trust/year --seeds data/trust/year/seeds.txt --all-months
 
-# 4. Rank every month as its own window, with the cluster known, 50 threads a month, two per
-#    author. Each month is dampened as of its own end (see trust rank, "Featured authors").
+# 4. Rank every month as its own window, with the cluster known, 50 threads a month, at most two
+#    per author in each month. --featured-as-of now reads the ledger as it stands today, in every
+#    month: a look back made now should lean away from the show's guests in January as much as in
+#    November. (The default, as of each month's end, dampens nobody before the first episode
+#    aired, so today's guests would come back at full score in every earlier month.)
 npm run trust -- rank --dir data/trust/year --seeds data/trust/year/seeds.txt --all-months \
-  --members data/weeks/<week>/membership.json --per-month 50 --max-per-author 2
-#    -> data/trust/year/rank/all-months/
+  --members data/weeks/<week>/membership.json --per-month 50 --max-per-author 2 --featured-as-of now
+#    -> data/trust/year/rank/all-months/ (rank.json's byMonth: each month's own counts;
+#       trustWindow: the first months, whose 90-day trust window reaches back before --since)
 
 # 5. The budget, nothing fetched or written; then the real run (resumable: run it again).
 npm run trust:lanes -- --rank data/trust/year/rank/all-months --out data/year/2026 \
@@ -347,7 +351,8 @@ npm run trust:size -- --digest data/year/2026
 For each month (every month the rank holds, within `--from` and `--to`), the first
 `--per-month` (30) rows of that month in `threads.tsv` make the trust lane and the first
 `--outside-per-month` (15) of `outside-threads.tsv` the outside lane; within a month the file's
-order is the month's own order (`monthRank`; `threadRank` is the row's place in the whole file).
+order is the month's own order (`monthRank`, from the rank's `monthRank` column when it has one,
+else counted from the file's order, which agrees; `threadRank` is the row's place in the whole file).
 A thread that ranks in two months (a long thread) is listed in the month where it ranked highest
 (the better `monthRank`, then the trust lane before the outside lane, then the higher score, then
 the earlier month) and noted in the others under `elsewhere` (its id and where it is listed),
@@ -360,7 +365,8 @@ fetched thread (authors, quoted authors, mentions) is read through `Consent.chec
 each month's threads are analysed together, apart from every other month, by the same composed
 code (`analyseApart` in `lib/lanes.mjs`: `findTags`, `analyze()`, `buildPrivate`,
 `buildSkeletons(..., outside: true)`) with that month as the window and the ledger's featured
-lookup as of the month's end. So every sensitivity mark, consent mark, opt-out,
+lookup as the rank read it: as of the month's end, or, for a rank made with `--featured-as-of
+now`, as of the instant the rank recorded. So every sensitivity mark, consent mark, opt-out,
 `!no-unauthenticated` label, request to the show, content label, small-account flag, bio note and
 the about-show rule is the scraper's own.
 
@@ -382,7 +388,12 @@ already listed that month).
 
 Each month's `.md` opens with the weekly rule adjusted: that it is that month, that the scores come
 from the cluster as it was that month, that engagement counts are as of the fetch and not of the
-month, that a thread deleted since is gone, and the featured factors actually in force that month.
+month, that a thread deleted since is gone, and the featured factors actually in force that month
+with their as-of point: as of today for a rank made with `--featured-as-of now` (the look-back
+setting, said so), or as of the month's end, with a note that a look back made today is ranked
+with `--featured-as-of now`. `year.md` (and `year.json`'s `trustWindow` and each month's
+`trustWindowDays`) says which months' trust rests on a shortened window, from `rank.json`'s
+`trustWindow`, so a reader knows the first month or two are thinner.
 An entry is the weekly entry without `inDigest` and `storyRank`, with `month` and `monthRank`.
 
 **The budget.** `--max-requests` defaults to 2000 here. The dry run prints the thread fetches not
@@ -422,18 +433,22 @@ opt-out rule), so:
   `--profile-max-age-hours` old counts as fresh (0 reads every profile again on every run); the
   weekly mode reads them fresh every run.
 
-**Measured so far** (the first real crawl, December 2026; see "Measured"): 500 repos is about
-11 GB downloaded and 229 MB kept for 125 days (`--since 125d`); a year (`--since 455d`) keeps more
-on disk, roughly in proportion to the days kept, not yet measured. Ranking a nine-day window took
-1.3 s (under 2 s) over 250k actions. On a real nine-day window the two trust lanes (75 entries, 65
-skeletons) cost about 0.53M estimated tokens to read in full against 2.23M for the five current
-lanes. **Not yet measured**: a crawl with `--since 455d` (download, disk, rounds to stability);
-`rank --all-months` over fifteen months (time and memory: it holds a month's actions at once);
-how many requests a real year plan needs (the guess of five accounts a thread) and how many
-threads are refused or deleted; what the year's lanes cost in tokens.
+**Measured** (the year crawl, December 2026; see "Measured"): 732 repos read with 1,603
+requests, 14.3 GB downloaded in about 24 minutes at the configured politeness with no 429, 826 MB
+kept; 15.0M events, of which 11.9M likes and 2.1M posts, over 392k accounts, 0.55M to 1.04M edges
+a month; the solve of fifteen months in 5.4 s; the unfetched share about 33%; the top 200 stable
+at 100% overlap after the third round; 703 of the 750 top threads (50 a month) with the root's
+text already in the log. `rank --all-months` over those fifteen months took 21.5 s (fifteen
+single-month runs, 118 s) and scored 300k to 400k threads a month; that run also showed the two
+faults fixed since (the author cap and the counts pooled over the months, and the featured
+dampening as of each month's end in a look back), so its lists are not the ones the steps above
+give now. On a real nine-day window the two trust lanes (75 entries, 65 skeletons) cost about
+0.53M estimated tokens to read in full against 2.23M for the five current lanes. **Not yet
+measured**: the corrected `rank --all-months`'s time; how many requests a real year plan needs
+(the guess of five accounts a thread) and how many threads are refused or deleted; what the
+year's lanes cost in tokens.
 
-**Limits.** `--max-per-author` with `--all-months` caps an author's threads over the whole file,
-not per month (rank's behaviour). The cluster for member flags is `--membership`; without it only
+**Limits.** The cluster for member flags is `--membership`; without it only
 the rank's seeds count as the cluster, and `year.md` says so. Engagement counts and profiles are
 today's, not the month's. A month's threads are analysed together, so two of them joined by a quote
 are one story; threads in different months never are.
@@ -553,7 +568,7 @@ crawl: stopped: the ranking is stable: the top 200 held for 2 rounds running (ov
 (it is not recorded, so a second `crawl` asks again); `unreachable` is recorded and is not a
 failure. Resuming a crawl on the same `--dir` skips everything settled.
 
-### `trust rank --dir <dir> --seeds <list> (--month 2026-03 | --since <date> --until <date> | --all-months) [--top 1000] [--per-month 300] [--accounts 1000] [--max-per-author 0] [--followers <tsv>] [--label <name>] [--members <file>] [--featured-factor 0.5 \| --no-featured] [--as-of-episode <id>] [--skip-empty-episodes] [--restart <a>]`
+### `trust rank --dir <dir> --seeds <list> (--month 2026-03 | --since <date> --until <date> | --all-months) [--top 1000] [--per-month 300] [--accounts 1000] [--max-per-author 0] [--followers <tsv>] [--label <name>] [--members <file>] [--featured-factor 0.5 \| --no-featured] [--as-of-episode <id>] [--skip-empty-episodes] [--featured-as-of window\|now] [--restart <a>]`
 
 Ranks the posts acted on inside the window, and their threads, by the trust of who acted.
 
@@ -618,13 +633,29 @@ score(post) = Σ over distinct accounts u that replied to, quoted, reposted or l
   `--featured-factor <x>` replaces `lastFactor` for one run, `--no-featured` turns it off, and
   `--as-of-episode <id>` counts k as if that aired episode were the latest (later episodes and
   appearances in them are ignored, whatever the window), for re-running a past window as it
-  stood. **With `--all-months` each month is dampened as of its own end**: an episode dated after
-  the month's end has not aired as far as that month goes, so an account featured in November is
-  not dampened in March, and one featured in March counts k from March's own latest episode
-  (`--as-of-episode`, when given, is one fixed point for every month). `rank.json`'s `featured`
-  keeps the window's end at its top level, as before, and adds `perMonth: true` and `byMonth`:
-  for each month its `asOf`, `airedEpisodes`, `emptyEpisodesSkipped`, `accountsDampened` and
-  `byFactor` (counts only). **Empty episodes**: `rank.featured.countEmptyEpisodes` (true, the rule
+  stood. **As of when** (config `rank.featured.asOf`, `--featured-as-of window|now` for one run):
+  - `"window"`, the default: as of the window's end, and **with `--all-months` as of each month's
+    own end**: an episode dated after the month's end has not aired as far as that month goes,
+    so an account featured in November is not dampened in March, and one featured in March
+    counts k from March's own latest episode (`--as-of-episode`, when given, is one fixed point
+    for every month). Right for re-running a past window as it would have been ranked then.
+    `rank.json`'s `featured` keeps the window's end at its top level, as before, and adds
+    `perMonth: true` and `byMonth`: for each month its `asOf`, `airedEpisodes`,
+    `emptyEpisodesSkipped`, `accountsDampened` and `byFactor` (counts only).
+  - `"now"`: the ledger as it stands when the command runs, one as-of point for every month and
+    every aired episode counting in each. **This is the look back's setting** ("The year look
+    back"): no episode had aired before November 2026, so as of each month's end nobody is
+    dampened in January to October and today's guests come back at full score in every month
+    before their episode; as of now they are lowered everywhere. "Now" is the command's clock,
+    which `TRUST_NOW` (unix seconds or a date-time) overrides, so a run can be repeated exactly;
+    `rank.json`'s `featured` records `asOf: { time }` (that instant), `perMonth: false` and no
+    `byMonth`. `--as-of-episode` fixes the point at an episode and is refused beside `now`
+    (exit 2; with `asOf: "now"` in the config, pass `--featured-as-of window` with it).
+
+  `rank.json`'s `featured` records `asOfMode` (`window`, `now`, or `episode` with
+  `--as-of-episode`) and `asOfModeFrom` (`--featured-as-of` or `rank.featured.asOf`). (The
+  committed config gained the `asOf` key, so its hash, and every trust vector's key, changed
+  once: the first `rank` or `solve` after it solves each month again; the vectors are the same.) **Empty episodes**: `rank.featured.countEmptyEpisodes` (true, the rule
   as it was) counts every aired episode in k; false, or `--skip-empty-episodes` for one run, leaves
   out an aired episode in which nobody has a counted appearance (not marked `aired: false`, in a
   role `roles` counts), so a guest is not let off sooner because an episode had no guests.
@@ -646,7 +677,8 @@ score(post) = Σ over distinct accounts u that replied to, quoted, reposted or l
   default): at most N threads by one root author in `threads.tsv`, that author's best first;
   later ones are skipped (the ranks close up) and counted as `threadsOverAuthorCap` in
   `rank.json` (over every thread scored, so it can count ones below `--top`). `posts.tsv` and
-  every score are unchanged. With the cap off the list is exactly what it was.
+  every score are unchanged. With the cap off the list is exactly what it was. With
+  `--all-months` the cap is **per month**: an author may hold N threads in every month.
 - **Trust vectors** are reused or solved: each `solve` and `rank` writes `trust/<month>.key`
   beside `trust/<month>.bin`, a fingerprint (FNV-1a 64) of the config file's bytes, the lengths
   of `accounts.tsv`, `subjects.tsv` and `repos.tsv` (append-only: they grow with every repo
@@ -658,18 +690,38 @@ score(post) = Σ over distinct accounts u that replied to, quoted, reposted or l
   `trust/restart-<a>/`, with the override in their key (see `trust solve`); the default label
   then gains `-restart-<a>` (`2026-03-restart-0.05`), and `rank.json`'s `restart` gives the
   value, whether it was an override and the vectors' folder.
-- `--all-months`: every month from the first with an interaction to the last, each ranked as its
-  own window; the best `--per-month` (`rank.perMonth`, 300) posts and threads of each month are
-  kept, so a post can appear once per month it was acted on. `--top` (`rank.top`, 1000) caps a
-  single window's posts and threads.
+- `--all-months`: every month from the first with an interaction to the last, **each ranked
+  exactly as `--month M` ranks it**: scored with that month's actions, dampened (as of the month's
+  end, or now), then the guards in the same order inside the month (the author cap, then the cut
+  at `--per-month`, `rank.perMonth`, 300, where a single window cuts at `--top`, `rank.top`,
+  1000), for posts and threads alike; the outside ranking likewise, its floor, `minHops`, author
+  cap and `top` all within the month. Only then are the months put in one file, ranked by score
+  (ties by month, then address), so a post or thread can appear once per month it was acted on.
+  **Rank numbering**: `rank` is the row's place in the whole file; every file gains a last column
+  `monthRank`, the row's place in its own month, which is exactly the `rank` a `--month` run gives
+  it (tested row for row: every column but `rank`, and `monthRank` against the single run's
+  `rank`). The file order within a month is that month's order, so `monthRank` also follows from
+  the order alone (`lib/year.mjs` uses the column when present). In the outside files
+  `authorTrustRank` is the place in that month's own trust list (what a `--month` run gives);
+  `accounts.tsv` stays the mean over the window. `rank.json`'s `counts` are the year's sums over
+  the months (a post scored in two months is counted in each; `counts.note` says so) and
+  **`byMonth`** gives each month's own: `actionsInWindow`, `actionsCounted`, `postsScored`,
+  `postsWritten`, `threadsScored`, `threadsOverAuthorCap`, `threadsWritten`,
+  `threadAuthorsWritten` (distinct root authors in the written threads), `trustWindowDays`,
+  `trustWindowShortened` and, with `--members`, `outside` (the same counts as `outside.counts`,
+  for that month). Each month's actions are read once and every shared step (the population,
+  the post index, the trust vectors, the hops, the ledger with `now`) is done once for the run,
+  not per month; a thread's `memberActors` comes from the same pass as its score.
 - **Size.** Follower counts are not in the log (they come from the AppView), so nothing
   size-adjusted is computed offline. Given `--followers` (a TSV of `did<TAB>followers`, header
   allowed), `posts.tsv` gains `followers`, `adjusted = score / ln(10 + author followers)` and
   `adjusted_rank` (by `adjusted`, among posts whose author has a count; others show `-`). Trust
   and `score` are unchanged.
 - Deterministic: every sum is taken in a fixed order (by post, then account id), ties are broken
-  by address, and `rank.json` holds no clock time, so the same log, seeds, exclusions and config
-  give byte-identical files (tested, including after the vectors are deleted and solved again).
+  by address, and `rank.json` holds no clock time (except, with `--featured-as-of now`, the
+  instant the ledger was read as of, which `TRUST_NOW` fixes), so the same log, seeds, exclusions
+  and config give byte-identical files (tested, including after the vectors are deleted and
+  solved again).
 
 - **Outside the cluster** (`--members <file>`): the scraper's `membership.json` (its `members`
   and its `seeds`, both; any JSON object with those arrays), or DIDs one per line. The cluster
@@ -701,20 +753,25 @@ score(post) = Σ over distinct accounts u that replied to, quoted, reposted or l
   `authorsWritten` and `authorsWithoutKnownHops`). Without `--members` every file is as before.
 
 It warns when the log's first action is later than the start of the first month's trust window
-(`time.windowDays` before the window): fetch with an earlier `--since`.
+(`time.windowDays` before the window): fetch with an earlier `--since`. **`rank.json`'s
+`trustWindow` says which months that touches**: `windowDays`, `logStarts` (the log's earliest
+kept interaction, follows aside, which keep no age limit) and `shortened`, each month of the
+window whose trust window starts before the log does, with the days of interactions its trust
+actually rests on (a month's trust counts the `windowDays` before its end). With a year fetched
+from `--since 455d`, the first month or two are thinner; `year.md` repeats it.
 
 Output in `<dir>/rank/<label>/` (the label defaults to the month, `all-months`, or the window's
 ends in the scraper's form, `2026-11-27T0000Z_2026-12-04T0000Z`):
 
 | file | what |
 |---|---|
-| `posts.tsv` | `rank score rawScore featuredFactor uri author month actors replies quotes reposts likes thread_root text_known` (+ `followers adjusted adjusted_rank`); `month` is the month of the post's first counted action (with `--all-months`, the month it was ranked in); the kind columns count distinct accounts, so one account can be in two; `thread_root` is `-` when unknown; `text_known` is 1 when the log holds the post itself (by a fetched account). No post text. |
+| `posts.tsv` | `rank score rawScore featuredFactor uri author month actors replies quotes reposts likes thread_root text_known` (+ `followers adjusted adjusted_rank`; + `monthRank` with `--all-months`, last, as in every list file); `month` is the month of the post's first counted action (with `--all-months`, the month it was ranked in); the kind columns count distinct accounts, so one account can be in two; `thread_root` is `-` when unknown; `text_known` is 1 when the log holds the post itself (by a fetched account). No post text. |
 | `threads.tsv` | `rank score rawScore featuredFactor root author month posts actors root_known`; `root` is the lone post's address when `root_known` is 0 |
 | `accounts.tsv` | `rank did handle trust fetched seed`: the mean of the window's monthly vectors, top `--accounts` (`rank.accounts`, 1000) |
 | `hydrate.txt` | the addresses in `posts.tsv` with `text_known` 0, in rank order: the posts a later AppView `getPosts` step must hydrate (not built here) |
 | `outside.tsv` | with `--members`: `rank score rawScore featuredFactor uri author month memberActors replies quotes reposts likes thread_root authorHops authorTrustRank text_known`; the kind columns count distinct cluster accounts |
 | `outside-threads.tsv` | with `--members`: `rank score rawScore featuredFactor root author month posts memberActors authorHops authorTrustRank root_known`; `posts` counts the thread's outside posts that were acted on |
-| `rank.json` | `format: late-cluster-trust-rank/1`: the window (`start`, `end`, `months`), likes on or off, the action weights, `configHash`, `trustKey`, the seeds, accounts and fetched repos, the unfetched share per month and its mean, the limits (with `maxPerAuthor`), `show` (the show's DIDs and handles), `restart` (the value, whether `--restart` overrode it, the vectors' folder), `featured` (see "Featured authors"), counts (actions in the window, counted, self-actions, excluded actors, authors and threads, the show's as actor, author and thread root and its posts left out, likes ignored, posts and threads scored and written, threads over the author cap, hydrate) and warnings |
+| `rank.json` | `format: late-cluster-trust-rank/1`: the window (`start`, `end`, `months`), likes on or off, the action weights, `configHash`, `trustKey`, the seeds, accounts and fetched repos, the unfetched share per month and its mean, `trustWindow` (the months with a shortened trust window), the limits (with `maxPerAuthor`), `show` (the show's DIDs and handles), `restart` (the value, whether `--restart` overrode it, the vectors' folder), `featured` (see "Featured authors"), counts (actions in the window, counted, self-actions, excluded actors, authors and threads, the show's as actor, author and thread root and its posts left out, likes ignored, posts and threads scored and written, threads over the author cap, distinct root authors written, hydrate; with `--all-months` the sums over the months) and warnings; with `--all-months`, `byMonth`: each month's own counts |
 
 ## The maths
 
@@ -867,6 +924,7 @@ are honoured, and certificates come from the system store plus `SSL_CERT_FILE` /
 | `rank.featured.path`, `episodesPath` | the ledger's `featured.json`, `episodes/` | the tracker (its folder is the ledger, whose episode files give aired and order) and where `<id>/episode.json` gives an air date; relative to the config's folder; `episodesPath` null to skip |
 | `rank.featured.enabled`, `lastFactor`, `recovery`, `roles` | true, 0.5, 0.5, null | dampening featured authors (see `trust rank`): on or off, the factor for the latest aired episode, how much of the dampening stays per aired episode since, the roles that count (null: all) |
 | `rank.featured.countEmptyEpisodes` | true | whether an aired episode that featured nobody counts in k; `--skip-empty-episodes` sets it false for one run |
+| `rank.featured.asOf` | `"window"` | the ledger as of each window's (and with `--all-months` each month's) end, or `"now"`, as it stands when the command runs (`TRUST_NOW` overrides the clock), in every month: the look back's setting; `--featured-as-of` overrides it for one run |
 | `rank.outside.minMemberActors`, `maxPerAuthor`, `minHops`, `top` | 3, 2, 0, 300 | `--members`: distinct cluster accounts an outside post or thread needs, posts and threads one author may hold (0: no cap), the fewest follow hops from the seeds an author may be (0: off; no known path always passes), rows written |
 | `crawl.maxRepos`, `maxRounds` | 200, 8 | `trust crawl`'s budget of repos over the whole crawl, and its rounds |
 | `crawl.stableTop`, `stableOverlap`, `stableSpearman`, `stableRounds` | 200, 0.95, 0.98, 2 | the stopping rule: the top N round against round, the overlap and Spearman a stable round needs, and how many stable rounds running stop the crawl |
@@ -916,6 +974,17 @@ share, is the stopping rule: a crawl's size is set by when the top stops moving,
 budget, never by driving the share down. How many rounds and repos the stability rule takes on
 real data is not measured yet: it was added after this crawl, and the next one is the first to
 run it.
+
+**The year crawl** (December 2026, `--since 455d`, for "The year look back"):
+
+| | |
+|---|---|
+| repos | 732 read with 1,603 requests; 14.3 GB downloaded in about 24 minutes; no 429 at the configured politeness |
+| kept | 826 MB; 15.0M events (11.9M likes, 2.1M posts) over 392k accounts |
+| solve | fifteen months in 5.4 s, 0.55M to 1.04M edges a month |
+| stability | the top 200 at 100% overlap after the third round; unfetched share about 33% |
+| rank `--all-months` | 21.5 s for fifteen months, 300k to 400k threads scored a month (fifteen single-month runs: 118 s); before the per-month fix |
+| roots in the log | 703 of the 750 top threads (50 a month) had the root's text already in the log |
 
 ## Tests
 
@@ -1000,6 +1069,20 @@ aired episode that featured nobody counting in k by default (0.875) and skipped 
 `--skip-empty-episodes` or `countEmptyEpisodes: false` (0.75, the two runs byte-identical),
 recorded in `rank.json`, and refused beside `--no-featured`.
 
+`--all-months` month by month (`tests/rank.rs`): on a world where one author roots a thread in
+February and two in March, and the outside ranking spans both months, with `--max-per-author 1`:
+every list file's rows for a month equal, row for row, the `--month` run's for that month (every
+column but `rank`; `monthRank` equal to that run's `rank`), with `--per-month` and `--top` alike
+at 50 and at 1; the author holding one thread in each month; `byMonth` equal to each single run's
+counts (main and outside) and the year's counts their sums. `--featured-as-of now`: an account
+featured in a November episode dampened in February and March with `now` (`TRUST_NOW` fixing the
+clock, recorded in `rank.json`, byte-identical on a re-run) and not with `window`; the same from
+`rank.featured.asOf`; `--as-of-episode` refused beside `now` (by flag or by config) and allowed
+with `--featured-as-of window`; `--no-featured` with it and a bad value refused;
+`--skip-empty-episodes` with `now`. The trust window: `rank.json`'s `trustWindow` naming February
+(14 days) and March (45 days) when the log starts on 15 February, March whole with a 20-day
+window, and `byMonth`'s `trustWindowDays`.
+
 `test/year.test.mjs` (Node, in `npm test`; the scraper's client with a mocked fetch): two months
 with threads of their own and one long thread in both (listed in February, where it ranked first,
 noted in January) and an outside thread in both (listed in January); a refusal for each reason
@@ -1010,7 +1093,10 @@ counts and the factors in force that month; `year.md` and its byte counts; the i
 no actor and no refused author in any file; a second run with no request and byte-identical, and
 profiles read again a day later; the dry run's plan, a real run over the budget refused before any
 request and run with `--force`; every profile batch failing leaving nothing listed; two folders
-byte-identical; `trust:size` on the year folder; the command line. `test/lanes.test.mjs` also checks
+byte-identical; `trust:size` on the year folder; the command line; the same lanes with and without
+the rank's `monthRank` column; `year.md` naming the month with a shortened trust window (and the
+full window when `--from` skips it); the rule text as of each month's end pointing at
+`--featured-as-of now`, and a rank made with `now` saying so in every month. `test/lanes.test.mjs` also checks
 that each lane's footer gives every refusal reason with the JSON's numbers.
 
 `test/compare.test.mjs` (Node, in the root `npm test`): fixtures in the digest's and `rank`'s

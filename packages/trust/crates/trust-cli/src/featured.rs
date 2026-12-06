@@ -26,7 +26,7 @@
 //! multiplies the score of every post they wrote and every thread they rooted; their actions on
 //! other posts, and trust itself, are untouched.
 
-use crate::config::{Config, fnv1a};
+use crate::config::{AsOfMode, Config, fnv1a};
 use crate::time::{iso, parse_datetime};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -44,6 +44,13 @@ pub struct FeaturedArgs {
     pub as_of_episode: Option<String>,
     /// `--skip-empty-episodes`: `rank.featured.countEmptyEpisodes` false for this run.
     pub skip_empty_episodes: bool,
+    /// `--featured-as-of window|now`: replaces `rank.featured.asOf` for this run.
+    pub as_of: Option<AsOfMode>,
+}
+
+/// The as-of mode in force: `--featured-as-of`, else `rank.featured.asOf`.
+pub fn as_of_mode(cfg: &Config, args: &FeaturedArgs) -> AsOfMode {
+    args.as_of.unwrap_or(cfg.rank.featured.as_of)
 }
 
 /// The factors in force for one ranking.
@@ -75,7 +82,8 @@ impl Featured {
     }
 
     /// Read the ledger and work out every author's factor, as of `as_of` (unix seconds: the end
-    /// of the ranking's window) or of `args.as_of_episode`.
+    /// of the ranking's window or month with `asOf` "window", the command's clock with "now") or
+    /// of `args.as_of_episode`.
     pub fn load(cfg: &Config, args: &FeaturedArgs, as_of: i64) -> Result<Featured> {
         let fc = &cfg.rank.featured;
         if args.off {
@@ -83,6 +91,12 @@ impl Featured {
         }
         if !fc.enabled {
             return Ok(Featured::off("rank.featured.enabled is false"));
+        }
+        let mode = as_of_mode(cfg, args);
+        if mode == AsOfMode::Now && args.as_of_episode.is_some() {
+            bail!(
+                "--as-of-episode fixes the as-of point at an episode; it cannot go with the featured as-of \"now\" (pass --featured-as-of window)"
+            );
         }
         let last = args.last_factor.unwrap_or(fc.last_factor);
         if !(0.0..=1.0).contains(&last) {
@@ -182,6 +196,8 @@ impl Featured {
                 Some(id) => json!({ "episode": id }),
                 None => json!({ "time": iso(as_of) }),
             },
+            "asOfMode": if args.as_of_episode.is_some() { "episode" } else { mode.as_str() },
+            "asOfModeFrom": if args.as_of.is_some() { "--featured-as-of" } else { "rank.featured.asOf" },
             "airedEpisodes": order,
             "countEmptyEpisodes": count_empty,
             "countEmptyEpisodesFrom": if args.skip_empty_episodes { "--skip-empty-episodes" } else { "rank.featured.countEmptyEpisodes" },

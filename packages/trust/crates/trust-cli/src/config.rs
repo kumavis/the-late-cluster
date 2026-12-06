@@ -145,6 +145,35 @@ pub struct RankFeatured {
     /// counts when k, the aired episodes since an appearance, is worked out. True keeps the
     /// rule as it was; `trust rank --skip-empty-episodes` sets it false for one run.
     pub count_empty_episodes: bool,
+    /// The point the ledger is read as of: `window` (the window's end; with `--all-months`, each
+    /// month's end) or `now` (the ledger as it stands when the command runs, in every month).
+    /// `trust rank --featured-as-of` overrides it for one run.
+    pub as_of: AsOfMode,
+}
+
+/// `rank.featured.asOf`: as of each window's (or month's) end, or as of now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AsOfMode {
+    #[default]
+    Window,
+    Now,
+}
+
+impl AsOfMode {
+    pub fn parse(s: &str) -> Option<AsOfMode> {
+        match s {
+            "window" => Some(AsOfMode::Window),
+            "now" => Some(AsOfMode::Now),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AsOfMode::Window => "window",
+            AsOfMode::Now => "now",
+        }
+    }
 }
 
 impl Default for RankFeatured {
@@ -157,6 +186,7 @@ impl Default for RankFeatured {
             recovery: 0.5,
             roles: None,
             count_empty_episodes: true,
+            as_of: AsOfMode::Window,
         }
     }
 }
@@ -405,6 +435,7 @@ mod tests {
         assert!(f.enabled, "dampening featured authors is on by the owner's request");
         assert_eq!((f.last_factor, f.recovery, f.roles.clone()), (0.5, 0.5, None));
         assert!(f.count_empty_episodes, "an episode that featured nobody still counts, by default");
+        assert_eq!(f.as_of, AsOfMode::Window, "each window as of its own end unless asked; a look back passes --featured-as-of now");
         assert!(c.featured_path().ends_with("docs/ledger/featured.json") && c.featured_path().exists());
         assert!(c.episodes_path().unwrap().ends_with("episodes"));
         assert_eq!(c.restart_override, None);

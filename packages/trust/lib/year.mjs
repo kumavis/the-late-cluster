@@ -114,8 +114,10 @@ function learnFromCache(consent, cacheDir) {
 }
 
 /**
- * Each month's candidates for one lane: the first `n` rows of that month in the rank file (the
- * file is ranked by score, so its order within a month is the month's own order).
+ * Each month's candidates for one lane: the first `n` rows of that month in the rank file. Each
+ * month was ranked as its own window (as `trust rank --month` ranks it) and the file then ranked
+ * by score, so its order within a month is the month's own order; `monthRank`, written by
+ * `trust rank --all-months`, says so outright and is used when present.
  */
 function monthCandidates(lane, rows, n, postRows, months) {
   const byRoot = new Map()
@@ -131,9 +133,10 @@ function monthCandidates(lane, rows, n, postRows, months) {
     if (!months.has(r.month)) continue
     const i = (seen.get(r.month) ?? 0) + 1
     seen.set(r.month, i)
-    if (i > n) continue
+    const monthRank = r.monthRank != null && r.monthRank !== '' ? Number(r.monthRank) : i
+    if (monthRank > n) continue
     out.push({
-      lane, month: r.month, monthRank: i, threadRank: Number(r.rank), root: r.root, author: r.author ?? didOfUri(r.root),
+      lane, month: r.month, monthRank, threadRank: Number(r.rank), root: r.root, author: r.author ?? didOfUri(r.root),
       score: Number(r.score), actors: lane === 'outside' ? num(r.memberActors) : num(r.actors), memberActors: num(r.memberActors),
       hops: num(r.authorHops), posts: [r.root, ...(byRoot.get(`${r.month}\t${r.root}`) ?? []).filter((u) => u !== r.root)],
       home: null, refused: null, id: null,
@@ -328,8 +331,11 @@ export async function buildYear({ rankDir, out, perMonth = 30, outsidePerMonth =
   const sorted = (o) => Object.fromEntries(Object.entries(o).sort())
   writeFileSync(checksPath, JSON.stringify({ read: sorted(checks), gone: sorted(gone) }) + '\n')
 
-  // Each month analysed apart, as of that month: its own window and the featured rule at its end.
+  // Each month analysed apart, as of that month: its own window, and the featured rule as the rank
+  // read it: at the month's end, or (trust rank --featured-as-of now, the look-back setting) at
+  // the moment the rank was made, for every month.
   const ledger = loadLedger(ledgerDir === undefined ? join(REPO_ROOT, 'docs', 'ledger') : ledgerDir, { repoRoot: REPO_ROOT })
+  const rankNow = R.meta.featured?.asOfMode === 'now' ? Date.parse(R.meta.featured?.asOf?.time) : NaN
   const files = new Map() // id -> skeleton
   const indexRows = []
   const taken = new Set()
@@ -341,7 +347,7 @@ export async function buildYear({ rankDir, out, perMonth = 30, outsidePerMonth =
     const window = { label: month, kind: 'month', start: monthStart(month), end: monthEnd(month) }
     const a = analyseApart({
       posts: [...store.posts.values()], store, window, skWindow: { label: month, kind: 'month', start: iso(window.start), end: iso(window.end) },
-      memberDids, consent, config, profiles, bios, featured: featuredLookup(ledger, window.end), showSet,
+      memberDids, consent, config, profiles, bios, featured: featuredLookup(ledger, Number.isFinite(rankNow) ? rankNow : window.end), showSet,
     })
     if (a.sk) claimIds(a.sk, month, taken)
     analysis.set(month, a)
@@ -452,8 +458,11 @@ export async function buildYear({ rankDir, out, perMonth = 30, outsidePerMonth =
   const skelText = new Map([...files].map(([id, f]) => [id, stringifySkeleton(f)]))
   const laneFiles = []
   const toc = []
+  // Which months' trust rests on a shortened window (the log starts after their trust window does).
+  const tw = R.meta.trustWindow ?? null
+  const shortDays = new Map((tw?.shortened ?? []).map((x) => [x.month, x.days]))
   for (const month of months) {
-    const row = { month, window: { start: iso(monthStart(month)), end: iso(monthEnd(month)) }, lanes: {}, refused: Object.fromEntries(REASONS.map((k) => [k, 0])), elsewhere: 0, mdBytes: 0, skeletons: 0, skeletonBytes: 0 }
+    const row = { month, window: { start: iso(monthStart(month)), end: iso(monthEnd(month)) }, trustWindowDays: shortDays.get(month) ?? tw?.windowDays ?? null, trustWindowShortened: tw ? shortDays.has(month) : null, lanes: {}, refused: Object.fromEntries(REASONS.map((k) => [k, 0])), elsewhere: 0, mdBytes: 0, skeletons: 0, skeletonBytes: 0 }
     const ids = new Set()
     for (const lane of TRUST_LANES) {
       const slice = lanesOut[`${month}.${lane}`]
@@ -473,6 +482,7 @@ export async function buildYear({ rankDir, out, perMonth = 30, outsidePerMonth =
   const year = {
     format: YEAR_FORMAT, rank: { label: R.meta.label ?? null, start: R.meta.window?.start ?? null, end: R.meta.window?.end ?? null },
     limits: { perMonth, outsidePerMonth, maxRequests }, cluster: clusterNote,
+    trustWindow: tw ? { windowDays: tw.windowDays, logStarts: tw.logStarts ?? null, shortened: (tw.shortened ?? []).filter((x) => monthSet.has(x.month)) } : null,
     consent: { optOutListed: config.optOut.accounts.length, askedTheShow: asked.handles.length, aboutShowFilesRead: asked.read, namesFromFolders: namesFrom.length },
     note: 'tokens are an estimate: bytes / 4, for each month\'s two lane .md files and the skeletons they point at; not part of the weekly pipeline',
     months: toc,
@@ -518,12 +528,23 @@ const kb = (b) => (b >= 10_240 ? `${(b / 1024).toFixed(0)} KB` : `${b} B`)
 const n = (x) => Number(x).toLocaleString('en-GB')
 const reasons = (r) => Object.entries(r).filter(([, v]) => v).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'
 
+/** year.md's sentence on the months whose trust rests on fewer days than the trust window. */
+export function trustWindowText(tw) {
+  if (!tw) return 'Trust windows: this rank does not say which months have a shortened trust window (it was made before trust rank recorded it); run trust rank --all-months again to know.'
+  const days = (d) => String(Math.round(Number(d) * 10) / 10)
+  if (!tw.shortened?.length) return `Trust windows: every month's trust rests on the full ${days(tw.windowDays)} days of interactions before the month's end.`
+  const list = tw.shortened.map((x) => `${x.month} (${days(x.days)} of ${days(tw.windowDays)} days)`).join(', ')
+  return `Trust windows: a month's trust counts the interactions in the ${days(tw.windowDays)} days before the month's end, and the trust log starts on ${String(tw.logStarts ?? '?').slice(0, 10)}, so ${tw.shortened.length === 1 ? 'one month rests' : `${tw.shortened.length} months rest`} on a shortened window: ${list}. Their rankings rest on fewer interactions and are thinner; fetch with an earlier --since for a full window.`
+}
+
 /** lanes/year.md: per month, what each lane holds, what was refused, and what it costs to read. */
 export function renderYearToc(y) {
   const out = [
     `# The year look back: ${y.months[0]?.month ?? '?'} to ${y.months.at(-1)?.month ?? '?'}`,
     '',
     'A table of contents for researchers: one trust lane and one outside lane per month, from trust rank --all-months alone, with no digest. Read the month\'s .md files; each opens with its rule. Tokens are an estimate (bytes / 4) of each month\'s two .md files plus the skeletons they point at. These lanes are not part of the weekly pipeline: nothing in the writers\' room reads them until the owner says so.',
+    '',
+    trustWindowText(y.trustWindow),
     '',
     `The cluster: ${y.cluster}. Consent: the opt-out list (${plural(y.consent.optOutListed, 'entry').replace(/entrys$/, 'entries')}), ${plural(y.consent.askedTheShow, 'request')} to the show from ${plural(y.consent.aboutShowFilesRead, 'weekly about-show file')}, and the names in the fetched threads${y.consent.namesFromFolders ? ` and in ${plural(y.consent.namesFromFolders, 'scrape cache')}` : ''} (packages/trust/README.md, "The year look back", on how this is weaker than a weekly scrape).`,
     '',

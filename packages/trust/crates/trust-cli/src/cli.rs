@@ -1,9 +1,9 @@
 //! Argument parsing and the subcommands. Exit codes follow the repo: 0 done, 1 refused or
 //! failed, 2 bad arguments. Errors print as `error: ...`.
 
-use crate::config::{Config, default_path};
+use crate::config::{AsOfMode, Config, default_path};
 use crate::extract::{self, Options as ExtractOptions};
-use crate::featured::FeaturedArgs;
+use crate::featured::{self, FeaturedArgs};
 use crate::fetch::{self, FetchArgs, Http};
 use crate::ids::{AccountList, read_list};
 use crate::log::{Log, RepoRow};
@@ -28,6 +28,7 @@ trust: rank accounts by EigenTrust from the show's seed accounts (packages/trust
                  [--top 1000] [--per-month 300] [--accounts 1000] [--max-per-author 0] [--followers <tsv>] [--label <name>]
                  [--members <membership.json>]   (also outside.tsv and outside-threads.tsv)
                  [--featured-factor 0.5 | --no-featured] [--as-of-episode <id>] [--skip-empty-episodes]
+                 [--featured-as-of window|now]   (now: the ledger as it stands today, in every month)
 
   every command: [--exclude <file>]... [--config <trust.json>]
   solve, frontier, crawl, rank: [--restart <a>] instead of solve.restart; lower reaches further from
@@ -357,6 +358,7 @@ fn cmd_rank(raw: &[String]) -> Result<i32> {
             "no-featured",
             "as-of-episode",
             "skip-empty-episodes",
+            "featured-as-of",
         ],
     )?;
     let cfg = load_config(&a)?;
@@ -397,12 +399,26 @@ fn cmd_rank(raw: &[String]) -> Result<i32> {
             },
             as_of_episode: a.one("as-of-episode").map(String::from),
             skip_empty_episodes: a.flag("skip-empty-episodes"),
+            as_of: a
+                .one("featured-as-of")
+                .map(|v| AsOfMode::parse(v).ok_or_else(|| usage(format!("--featured-as-of: expected window or now, got {v}"))))
+                .transpose()?,
         },
     };
     if args.featured.off
-        && (args.featured.last_factor.is_some() || args.featured.as_of_episode.is_some() || args.featured.skip_empty_episodes)
+        && (args.featured.last_factor.is_some()
+            || args.featured.as_of_episode.is_some()
+            || args.featured.skip_empty_episodes
+            || args.featured.as_of.is_some())
     {
-        return Err(usage("--no-featured goes alone: not with --featured-factor, --as-of-episode or --skip-empty-episodes"));
+        return Err(usage(
+            "--no-featured goes alone: not with --featured-factor, --as-of-episode, --skip-empty-episodes or --featured-as-of",
+        ));
+    }
+    if args.featured.as_of_episode.is_some() && featured::as_of_mode(&cfg, &args.featured) == AsOfMode::Now {
+        return Err(usage(
+            "--as-of-episode cannot go with the featured as-of \"now\" (--featured-as-of now, or rank.featured.asOf): it fixes the as-of point at that episode; pass --featured-as-of window with it",
+        ));
     }
     let started = std::time::Instant::now();
     let o = rank::run(&cfg, &log, &args)?;
