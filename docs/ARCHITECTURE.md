@@ -284,9 +284,11 @@ episode. `<seg>` is a segment id.
 | `npm run trust -- solve --dir data/trust/<label> --seeds <list> [--month 2026-03 \| --all-months] [--per-seed]` | monthly local-trust matrices from the log, solved from the seeds; writes `trust/<month>.bin`, `.tsv` and `.per-seed.tsv`; prints the unfetched share |
 | `npm run trust -- frontier --dir data/trust/<label> --seeds <list> [--top 200]` | the highest-trust accounts not yet fetched (and not recently unreachable), one DID per line, for the next `fetch`; with the ranking's stability against the last crawl round when there is one |
 | `npm run trust -- crawl --dir data/trust/<label> --seeds <list> [--max-repos 200] [--max-rounds 8] [--since <date>\|<n>d]` | fetch the seeds, then solve and fetch the frontier round after round, until the month's top `crawl.stableTop` holds still (overlap and Spearman against the previous round, kept in `crawl-top.tsv`, for `crawl.stableRounds` rounds), the budget is spent, the rounds run out, nothing is left, or the unfetched share is under `frontier.stopShare` when that is set (off by default); one line per round; fetch's politeness throughout |
-| `npm run trust -- rank --dir data/trust/<label> --seeds <list> (--month 2026-03 \| --since <date> --until <date> \| --all-months) [--top 1000] [--per-month 300] [--max-per-author 0] [--followers <tsv>]` | posts and threads acted on in the window, scored by the trust of who replied, quoted, reposted or liked (each account once, at its strongest action, never the author, never the show's own account), each action at its own month's trust; the show's posts and threads rooted on them left out and counted; at most `--max-per-author` threads per root author when set; solves a month whose vector is stale; writes `rank/<label>/` (`posts.tsv`, `threads.tsv`, `accounts.tsv`, `hydrate.txt`, `rank.json`), no post text |
+| `npm run trust -- rank --dir data/trust/<label> --seeds <list> (--month 2026-03 \| --since <date> --until <date> \| --all-months) [--top 1000] [--per-month 300] [--max-per-author 0] [--followers <tsv>] [--members <membership.json>]` | posts and threads acted on in the window, scored by the trust of who replied, quoted, reposted or liked (each account once, at its strongest action, never the author, never the show's own account), each action at its own month's trust; the show's posts and threads rooted on them left out and counted; at most `--max-per-author` threads per root author when set; solves a month whose vector is stale; writes `rank/<label>/` (`posts.tsv`, `threads.tsv`, `accounts.tsv`, `hydrate.txt`, `rank.json`), no post text. With `--members` (the scraper's `membership.json`, or DIDs one per line) also `outside.tsv` and `outside-threads.tsv`: posts and threads by accounts outside the cluster, scored by the cluster's actions alone, with the author's follow hops from the seeds and trust rank, under the `rank.outside.*` guards; `threads.tsv` gains `memberActors` and `authorHops`; counts only, never who acted |
 | `npm run trust:compare -- --digest <scrape folder> --rank data/trust/<label>/rank/<label> [--top 30] [--out <dir>]` | the scraper's digest and `trust rank` for the same window, side by side: accounts, stories, what each alone found, concentration; `compare.json` and `compare.md` under `data/` (private, never committed, no post text); refuses windows more than a day apart (Node builtins only) |
 | `node packages/trust/bin/seeds.mjs --from <scrape folder> [--out <file>]` | the seeds' DIDs, one per line, from the scraper's `membership.json` or `digest.json`, the opt-out list applied |
+| `npm run trust:lanes -- --digest <scrape folder> --rank <rank folder> [--top 40] [--outside-top 40] [--max-requests <n>] [--out <folder>] [--dry-run]` | the trust and outside lanes for researchers: the top threads of `threads.tsv` and `outside-threads.tsv`, each pointing at the digest's skeleton when it holds one, else fetched (`getPostThread`, the scraper's client, cache, budget and politeness, profiles read fresh) and built into an `x-…` skeleton by the scraper's own analysis and consent code, as the tagged lane builds an outside-cluster target; writes `lanes/trust.*`, `lanes/outside.*` and `trust/` (its own skeletons, index and by-post map) and leaves every other file in the folder as it was; `--dry-run` counts the requests and writes nothing. Written, not read by the pipeline: whether these lanes join it is the owner's decision |
+| `npm run trust:size -- --digest <scrape folder> [--json]` | per lane in `lanes/`: entries, distinct skeletons, bytes of the lane's `.md` and of the skeletons it points at, and a token estimate (bytes / 4, labelled an estimate); totals for the current lanes, the trust lanes and the whole `skeletons/` folder. Reads files only |
 | `npm run bot -- announce <ep> [--live]` | compose the announcement post; dry run unless `--live` |
 | `npm run bot -- post <ep> --video <file.mp4> --text-file <file> [--alt-file <file>] [--captions <file.vtt>] [--lang en] [--aspect <w>:<h>] [--upload-only] [--live]` | post the episode's video (no mention, no link), uploaded as a stream to the video service; `--upload-only` uploads and keeps the blob for a later post; dry run unless `--live` |
 | `npm run bot -- post --undo <post> [--live]` | delete one of the show's own posts (another account's is refused before any request); the dry run shows what goes with it; dry run unless `--live` |
@@ -471,6 +473,20 @@ through the seeds' eyes, and sets that beside what the scraper found for the sam
   follows are. `rank.maxPerAuthor` / `--max-per-author` (0, off, by default) caps the threads one
   root author may hold in `threads.tsv`. Same log, same bytes. Hydrating the posts it
   lists (`hydrate.txt`) from the AppView is the next step and is not built.
+- **Outside the cluster.** Given the cluster (`--members`), `trust rank` also ranks the posts
+  whose author is not a member, a seed, the show or excluded, by the cluster's actions alone, with
+  a floor of distinct cluster actors (`rank.outside.minMemberActors`, 3), a per-author cap (2), an
+  optional minimum of follow hops from the seeds, and the author's place in the window's trust
+  list. Hops come from the follows in the log, so they say what the crawl knows: a true distance
+  can be shorter, and no known path is not far away.
+- **Trust lanes** (`npm run trust:lanes`, Node, in `npm test`): a short ranked list for
+  researchers instead of every skeleton, so a long look back costs fewer model tokens; `npm run
+  trust:size` shows the saving in bytes and estimated tokens. It composes the scraper's own code
+  (its client, `PostStore`, `Consent`, `analyze`, `buildSkeletons`) and reimplements no rule. To
+  leave the digest folder's files byte-identical it writes its skeletons, their index and the
+  lane hints for digest skeletons to `trust/`, and only new files to `lanes/`. **The lanes are
+  written but not part of the pipeline**: the writers' room does not read them until the owner
+  says so.
 - **The comparison** (`npm run trust:compare`, Node builtins only, in `npm test`): the digest
   against the trust ranking for one window, refused when the windows differ by more than a day.
   It applies the scraper's own `Consent` and opt-out list, drops what the digest marks redacted,
@@ -685,7 +701,7 @@ owner's choice, which is recorded in the DNA, not the constitution.
   `Cargo.lock`, tested by `cargo test`, and nothing in `npm test`, `npm run verify`, CI or deploy
   needs cargo. Its outputs are gitignored like the scraper's. What compares its output with the
   scraper's is Node (`packages/trust/bin/`, `lib/`), reads files only, and is tested in
-  `npm test`.
+  `npm test`; so is `trust:lanes`, which reads the network only through the scraper's client.
 - **The site URL is committed configuration, not environment.** Otherwise two people
   building the same episode would commit different pages and `verify` could not tell.
 - **Subagents make the episode; a person approves it.** See "The weekly pipeline".

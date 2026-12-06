@@ -25,6 +25,7 @@ trust: rank accounts by EigenTrust from the show's seed accounts (packages/trust
                  [--top 200] [--month 2026-03] [--max-bytes <n>]
   trust rank     --dir data/trust/<label> --seeds <file> (--month 2026-03 | --since <date> --until <date> | --all-months)
                  [--top 1000] [--per-month 300] [--accounts 1000] [--max-per-author 0] [--followers <tsv>] [--label <name>]
+                 [--members <membership.json>]   (also outside.tsv and outside-threads.tsv)
 
   every command: [--exclude <file>]... [--config <trust.json>]
   lists (--dids, --seeds, --exclude): a text file of DIDs, a JSON list, the scraper's
@@ -320,7 +321,21 @@ fn cmd_crawl(raw: &[String]) -> Result<i32> {
 fn cmd_rank(raw: &[String]) -> Result<i32> {
     let a = Args::parse(
         raw,
-        &["dir", "seeds", "month", "since", "until", "all-months", "top", "per-month", "accounts", "max-per-author", "followers", "label"],
+        &[
+            "dir",
+            "seeds",
+            "month",
+            "since",
+            "until",
+            "all-months",
+            "top",
+            "per-month",
+            "accounts",
+            "max-per-author",
+            "followers",
+            "label",
+            "members",
+        ],
     )?;
     let cfg = load_config(&a)?;
     let log = Log::open_existing(&label_dir(&a, "dir")?)?;
@@ -351,16 +366,18 @@ fn cmd_rank(raw: &[String]) -> Result<i32> {
         show: cfg.show_accounts()?,
         followers,
         label: a.one("label").map(String::from),
+        members: a.one("members").map(rank::read_members).transpose()?,
     };
     let started = std::time::Instant::now();
     let o = rank::run(&cfg, &log, &args)?;
     let list = |v: &[Month]| if v.is_empty() { "none".to_string() } else { v.iter().map(Month::to_string).collect::<Vec<_>>().join(" ") };
     println!(
-        "rank: trust solved for {}, reused for {}; {} posts and {} threads written in {:.2}s -> {}",
+        "rank: trust solved for {}, reused for {}; {} posts and {} threads written{} in {:.2}s -> {}",
         list(&o.solved),
         list(&o.reused),
         o.posts,
         o.threads,
+        o.outside.map_or(String::new(), |(p, t)| format!("; outside the cluster, {p} posts and {t} threads")),
         started.elapsed().as_secs_f64(),
         o.out.display()
     );

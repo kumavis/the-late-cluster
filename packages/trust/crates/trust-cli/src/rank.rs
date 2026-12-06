@@ -18,8 +18,14 @@
 //! posts and every post in a thread rooted on one are left out, and it never counts as an
 //! actor. The digest sets posts about the show aside for the reviewers; this is the trust
 //! side's match. Trust itself is unchanged: the show is not a seed, its follows are.
+//!
+//! Outside the cluster (`--members`): the posts whose author is not a member, not a seed, not
+//! the show and not excluded, scored only by the cluster's own actions on them (members and
+//! seeds, each once at its strongest action, weighted by trust exactly as above), with the
+//! author's follow distance from the seeds and rank in the window's trust list. Who acted is
+//! never written, only how many.
 
-use crate::config::Config;
+use crate::config::{Config, RankOutside};
 use crate::ids::AccountList;
 use crate::log::{Kind, Log};
 use crate::solve::{self, MonthlyGraphs, Population};
@@ -28,7 +34,7 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -57,6 +63,9 @@ pub struct RankArgs {
     /// did -> followers, from `--followers`.
     pub followers: Option<BTreeMap<String, u64>>,
     pub label: Option<String>,
+    /// The cluster (`--members`: the scraper's members and seeds). When given, `outside.tsv`
+    /// and `outside-threads.tsv` are written too.
+    pub members: Option<AccountList>,
 }
 
 /// The kinds that act on a post, in column order.
@@ -113,6 +122,8 @@ pub struct ThreadRow {
     pub month: Month,
     pub posts: usize,
     pub actors: usize,
+    /// With `--members`: how many of `actors` are in the cluster (members and seeds).
+    pub member_actors: Option<usize>,
 }
 
 /// What the log knows about posts: thread roots and which posts' text it holds.
@@ -202,11 +213,11 @@ pub fn show_dids(log: &Log, show: &AccountList) -> HashSet<String> {
 }
 
 /// One counted action: (subject, actor, contribution, kind bit, time).
-type Act = (u32, u32, f64, u8, u32);
+pub type Act = (u32, u32, f64, u8, u32);
 
-/// Score every post acted on in [since, until).
+/// Every counted action on a post in [since, until): what `score_window` sums.
 #[allow(clippy::too_many_arguments)]
-pub fn score_window(
+pub fn collect_acts(
     cfg: &Config,
     log: &Log,
     pop: &Population,
@@ -216,7 +227,7 @@ pub fn score_window(
     since: i64,
     until: i64,
     counts: &mut Counts,
-) -> Result<(Vec<PostRow>, Vec<ThreadRow>)> {
+) -> Result<Vec<Act>> {
     let mut acts: Vec<Act> = vec![];
     // Author and thread decisions per subject, so each is made once.
     let mut subject_ok: HashMap<u32, Subject> = HashMap::new();
@@ -287,6 +298,29 @@ pub fn score_window(
         }
         m = m.next();
     }
+    Ok(acts)
+}
+
+/// Score every post acted on in [since, until).
+#[allow(clippy::too_many_arguments)]
+pub fn score_window(
+    cfg: &Config,
+    log: &Log,
+    pop: &Population,
+    trust: &BTreeMap<Month, Vec<f64>>,
+    idx: &PostIndex,
+    show: &HashSet<String>,
+    since: i64,
+    until: i64,
+    counts: &mut Counts,
+) -> Result<(Vec<PostRow>, Vec<ThreadRow>)> {
+    let acts = collect_acts(cfg, log, pop, trust, idx, show, since, until, counts)?;
+    Ok(aggregate(log, idx, acts))
+}
+
+/// Posts and threads from counted actions, each actor once per post (and per thread) at its
+/// strongest action; both lists ranked by score, ties by address.
+pub fn aggregate(log: &Log, idx: &PostIndex, mut acts: Vec<Act>) -> (Vec<PostRow>, Vec<ThreadRow>) {
     // A fixed order, so every sum below is taken the same way on every run.
     acts.par_sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(b.2.total_cmp(&a.2)).then(a.3.cmp(&b.3)).then(a.4.cmp(&b.4)));
 
@@ -372,11 +406,12 @@ pub fn score_window(
             month,
             posts: n,
             actors: tactors[i],
+            member_actors: None,
         })
         .collect();
     rows.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.uri.cmp(&b.uri)));
     trows.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.root.cmp(&b.root)));
-    Ok((rows, trows))
+    (rows, trows)
 }
 
 /// Keep at most `cap` threads per root author, best first (the list is already ranked); 0 keeps
@@ -394,6 +429,186 @@ pub fn cap_per_author(threads: &mut Vec<ThreadRow>, cap: usize) -> usize {
     });
     before - threads.len()
 }
+
+/// The cluster for the outside ranking: `--members`, the scraper's `membership.json` (its
+/// `members` and its `seeds`, both), any JSON object holding such arrays, or a text file of
+/// DIDs, one per line. Entries that are not DIDs are kept as handles and ignored: the cluster is
+/// matched by DID.
+pub fn read_members(arg: &str) -> Result<AccountList> {
+    let text = std::fs::read_to_string(arg).with_context(|| format!("--members: reading {arg}"))?;
+    if !text.trim_start().starts_with('{') {
+        return crate::ids::parse_list(&text).with_context(|| format!("--members: reading {arg}"));
+    }
+    let v: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("--members: parsing {arg}"))?;
+    let mut l = AccountList::default();
+    let mut any = false;
+    for k in ["members", "seeds"] {
+        let Some(arr) = v.get(k).and_then(|x| x.as_array()) else { continue };
+        any = true;
+        for item in arr {
+            match item {
+                serde_json::Value::String(s) => l.add(s),
+                serde_json::Value::Object(o) => {
+                    if let Some(d) = o.get("did").and_then(|x| x.as_str()) {
+                        l.add(d)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !any {
+        bail!("--members: {arg} holds no members or seeds array (give the scraper's membership.json or a file of DIDs)");
+    }
+    Ok(l)
+}
+
+/// Who is in the cluster, by DID and by dense id: the members given, and every seed.
+pub struct Cluster {
+    pub dids: HashSet<String>,
+    pub in_cluster: Vec<bool>,
+    /// DIDs given with `--members` (members and seeds there).
+    pub given: usize,
+    /// Entries in `--members` that were not DIDs.
+    pub handles_ignored: usize,
+}
+
+impl Cluster {
+    pub fn new(pop: &Population, members: &AccountList, seeds: &AccountList) -> Cluster {
+        let mut dids: HashSet<String> = members.dids.iter().cloned().collect();
+        dids.extend(seeds.dids.iter().cloned());
+        dids.extend(pop.seeds.iter().map(|&s| pop.dids[s as usize].clone()));
+        let in_cluster = pop.dids.iter().map(|d| dids.contains(d)).collect();
+        Cluster { dids, in_cluster, given: members.dids.len(), handles_ignored: members.handles.len() }
+    }
+}
+
+/// Follow hops from the seeds: breadth-first over the follow edges in the log (a seed is 0, an
+/// account a seed follows is 1, ...). Only fetched accounts have outgoing follows, so `None` means
+/// no known path, and a known distance can only overstate the true one. Excluded accounts are
+/// neither reached nor passed through.
+pub fn follow_hops(log: &Log, pop: &Population) -> Result<Vec<Option<u32>>> {
+    let n = pop.n();
+    let mut adj: Vec<Vec<u32>> = vec![vec![]; n];
+    for m in log.months()? {
+        for e in log.read_events(m)? {
+            let (s, d) = (e.src as usize, e.dst as usize);
+            if e.kind != Kind::Follow || s >= n || d >= n || s == d || pop.excluded[s] || pop.excluded[d] {
+                continue;
+            }
+            adj[s].push(e.dst);
+        }
+    }
+    let mut dist = vec![None; n];
+    let mut queue = VecDeque::new();
+    for &s in &pop.seeds {
+        if dist[s as usize].is_none() && !pop.excluded[s as usize] {
+            dist[s as usize] = Some(0u32);
+            queue.push_back(s);
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        let du = dist[u as usize].unwrap();
+        for &v in &adj[u as usize] {
+            if dist[v as usize].is_none() {
+                dist[v as usize] = Some(du + 1);
+                queue.push_back(v);
+            }
+        }
+    }
+    Ok(dist)
+}
+
+/// What the outside ranking counted and left out, summed over the window (every month of it with
+/// `--all-months`). Counts only: never who.
+#[derive(Default, Debug, Clone)]
+pub struct OutsideCounts {
+    /// Cluster accounts' counted actions on posts by accounts outside the cluster.
+    pub actions: u64,
+    pub posts_scored: usize,
+    pub posts_below_floor: usize,
+    pub posts_nearer: usize,
+    pub posts_over_cap: usize,
+    pub threads_scored: usize,
+    pub threads_rooted_in_cluster: usize,
+    pub threads_below_floor: usize,
+    pub threads_nearer: usize,
+    pub threads_over_cap: usize,
+}
+
+/// The guards, in order: the floor of distinct cluster actors, `minHops`, one author's share,
+/// `top`. The list is already ranked. Returns (below floor, nearer than minHops, over the cap).
+fn guard<T>(
+    rows: &mut Vec<T>,
+    o: &RankOutside,
+    actors: impl Fn(&T) -> usize,
+    author: impl Fn(&T) -> &str,
+    hops: &dyn Fn(&str) -> Option<u32>,
+) -> (usize, usize, usize) {
+    let before = rows.len();
+    rows.retain(|r| actors(r) >= o.min_member_actors);
+    let below = before - rows.len();
+    let before = rows.len();
+    if o.min_hops > 0 {
+        rows.retain(|r| hops(author(r)).is_none_or(|h| h >= o.min_hops));
+    }
+    let nearer = before - rows.len();
+    let before = rows.len();
+    if o.max_per_author > 0 {
+        let mut held: HashMap<String, usize> = HashMap::new();
+        rows.retain(|r| {
+            let n = held.entry(author(r).to_string()).or_default();
+            *n += 1;
+            *n <= o.max_per_author
+        });
+    }
+    let over = before - rows.len();
+    rows.truncate(o.top);
+    (below, nearer, over)
+}
+
+/// The outside ranking for one window: posts by accounts outside the cluster, scored by the
+/// cluster's actions alone, and the threads rooted on such posts.
+#[allow(clippy::too_many_arguments)]
+pub fn outside_window(
+    log: &Log,
+    idx: &PostIndex,
+    acts: &[Act],
+    cluster: &Cluster,
+    hops: &dyn Fn(&str) -> Option<u32>,
+    o: &RankOutside,
+    counts: &mut OutsideCounts,
+) -> (Vec<PostRow>, Vec<ThreadRow>) {
+    let mut outside_author: HashMap<u32, bool> = HashMap::new();
+    let kept: Vec<Act> = acts
+        .iter()
+        .filter(|a| {
+            cluster.in_cluster[a.1 as usize]
+                && *outside_author
+                    .entry(a.0)
+                    .or_insert_with(|| log.subjects.name(a.0).and_then(author_of).is_some_and(|d| !cluster.dids.contains(d)))
+        })
+        .copied()
+        .collect();
+    counts.actions += kept.len() as u64;
+    let (mut posts, threads) = aggregate(log, idx, kept);
+    counts.posts_scored += posts.len();
+    let (mut threads, rooted_in): (Vec<ThreadRow>, Vec<ThreadRow>) = threads.into_iter().partition(|t| !cluster.dids.contains(&t.author));
+    counts.threads_rooted_in_cluster += rooted_in.len();
+    counts.threads_scored += threads.len();
+    let (b, n, c) = guard(&mut posts, o, |r| r.actors, |r| r.author.as_str(), hops);
+    counts.posts_below_floor += b;
+    counts.posts_nearer += n;
+    counts.posts_over_cap += c;
+    let (b, n, c) = guard(&mut threads, o, |t| t.actors, |t| t.author.as_str(), hops);
+    counts.threads_below_floor += b;
+    counts.threads_nearer += n;
+    counts.threads_over_cap += c;
+    (posts, threads)
+}
+
+/// A window's posts and threads, and the outside ranking's when the cluster is known.
+type Pieces = (Vec<PostRow>, Vec<ThreadRow>, Option<(Vec<PostRow>, Vec<ThreadRow>)>);
 
 /// Trust vectors by month, and per month whether it was solved in this run (else reused).
 pub type MonthlyTrust = (BTreeMap<Month, Vec<f64>>, Vec<(Month, bool)>);
@@ -479,6 +694,8 @@ pub struct RankOutcome {
     pub threads: usize,
     pub solved: Vec<Month>,
     pub reused: Vec<Month>,
+    /// Outside posts and threads written, with `--members`.
+    pub outside: Option<(usize, usize)>,
 }
 
 pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
@@ -524,11 +741,37 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
     let show = show_dids(log, &args.show);
     let mut counts = Counts::default();
 
-    let (mut posts, mut threads) = match args.window {
+    // The outside ranking (`--members`): who the cluster is, and each account's follow hops.
+    let cluster = args.members.as_ref().map(|m| Cluster::new(&pop, m, &args.seeds));
+    let hops_by_id = if cluster.is_some() { follow_hops(log, &pop)? } else { vec![] };
+    let hop_of = |did: &str| -> Option<u32> { log.accounts.get(did).and_then(|id| hops_by_id.get(id as usize).copied().flatten()) };
+    let mut ocounts = OutsideCounts::default();
+    let piece = |s: i64, u: i64, counts: &mut Counts, oc: &mut OutsideCounts| -> Result<Pieces> {
+        let acts = collect_acts(cfg, log, &pop, &trust, &idx, &show, s, u, counts)?;
+        let outside = cluster.as_ref().map(|c| outside_window(log, &idx, &acts, c, &hop_of, &cfg.rank.outside, oc));
+        // With the cluster known, each thread also says how many of its actors are the cluster's.
+        let in_cluster: Option<HashMap<String, usize>> = cluster.as_ref().map(|c| {
+            let mine: Vec<Act> = acts.iter().filter(|a| c.in_cluster[a.1 as usize]).copied().collect();
+            aggregate(log, &idx, mine).1.into_iter().map(|t| (t.root, t.actors)).collect()
+        });
+        let (p, mut t) = aggregate(log, &idx, acts);
+        if let Some(m) = &in_cluster {
+            for th in &mut t {
+                th.member_actors = Some(m.get(&th.root).copied().unwrap_or(0));
+            }
+        }
+        Ok((p, t, outside))
+    };
+    let by_post = |a: &PostRow, b: &PostRow| b.score.total_cmp(&a.score).then(a.month.cmp(&b.month)).then_with(|| a.uri.cmp(&b.uri));
+    let by_thread =
+        |a: &ThreadRow, b: &ThreadRow| b.score.total_cmp(&a.score).then(a.month.cmp(&b.month)).then_with(|| a.root.cmp(&b.root));
+
+    let (mut posts, mut threads, outside) = match args.window {
         Window::AllMonths => {
             let (mut p, mut t) = (vec![], vec![]);
+            let mut out: Option<(Vec<PostRow>, Vec<ThreadRow>)> = cluster.as_ref().map(|_| (vec![], vec![]));
             for &m in &months {
-                let (mut pm, mut tm) = score_window(cfg, log, &pop, &trust, &idx, &show, m.start(), m.end(), &mut counts)?;
+                let (mut pm, mut tm, om) = piece(m.start(), m.end(), &mut counts, &mut ocounts)?;
                 pm.truncate(args.per_month);
                 tm.truncate(args.per_month);
                 for r in &mut pm {
@@ -539,12 +782,22 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
                 }
                 p.extend(pm);
                 t.extend(tm);
+                if let (Some((op, ot)), Some((mut opm, mut otm))) = (out.as_mut(), om) {
+                    opm.iter_mut().for_each(|r| r.month = m);
+                    otm.iter_mut().for_each(|r| r.month = m);
+                    op.extend(opm);
+                    ot.extend(otm);
+                }
             }
-            p.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.month.cmp(&b.month)).then_with(|| a.uri.cmp(&b.uri)));
-            t.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.month.cmp(&b.month)).then_with(|| a.root.cmp(&b.root)));
-            (p, t)
+            p.sort_by(by_post);
+            t.sort_by(by_thread);
+            if let Some((op, ot)) = out.as_mut() {
+                op.sort_by(by_post);
+                ot.sort_by(by_thread);
+            }
+            (p, t, out)
         }
-        _ => score_window(cfg, log, &pop, &trust, &idx, &show, since, until, &mut counts)?,
+        _ => piece(since, until, &mut counts, &mut ocounts)?,
     };
     let scored_posts = posts.len();
     let scored_threads = threads.len();
@@ -612,9 +865,13 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
     f.flush()?;
 
     let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("threads.tsv"))?);
-    writeln!(f, "rank\tscore\troot\tauthor\tmonth\tposts\tactors\troot_known")?;
+    write!(f, "rank\tscore\troot\tauthor\tmonth\tposts\tactors\troot_known")?;
+    if cluster.is_some() {
+        write!(f, "\tmemberActors\tauthorHops")?;
+    }
+    writeln!(f)?;
     for (i, t) in threads.iter().enumerate() {
-        writeln!(
+        write!(
             f,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             i + 1,
@@ -626,6 +883,10 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
             t.actors,
             u8::from(t.root_known)
         )?;
+        if cluster.is_some() {
+            write!(f, "\t{}\t{}", t.member_actors.unwrap_or(0), hop_of(&t.author).map_or("-".to_string(), |h| h.to_string()))?;
+        }
+        writeln!(f)?;
     }
     f.flush()?;
 
@@ -660,6 +921,98 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
     let mut seen = HashSet::new();
     let hydrate: Vec<&str> = posts.iter().filter(|r| !r.text_known && seen.insert(r.uri.as_str())).map(|r| r.uri.as_str()).collect();
     std::fs::write(out.join("hydrate.txt"), hydrate.iter().map(|u| format!("{u}\n")).collect::<String>())?;
+
+    // outside.tsv and outside-threads.tsv: the outside ranking, counts only, never who acted.
+    let mut outside_meta = None;
+    if let (Some(c), Some((op, ot))) = (&cluster, &outside) {
+        // The rank in the window's trust list: accounts.tsv's order, past its cut too.
+        let mut trust_rank = vec![0usize; pop.n()];
+        for (r, i) in solve::ranked(&pop, &mean, pop.n(), |_| true).into_iter().enumerate() {
+            trust_rank[i] = r + 1;
+        }
+        let rank_of = |did: &str| -> String {
+            log.accounts
+                .get(did)
+                .map(|id| trust_rank.get(id as usize).copied().unwrap_or(0))
+                .filter(|&r| r > 0)
+                .map_or("-".into(), |r| r.to_string())
+        };
+        let hops_s = |did: &str| hop_of(did).map_or("-".to_string(), |h| h.to_string());
+        let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("outside.tsv"))?);
+        writeln!(
+            f,
+            "rank\tscore\turi\tauthor\tmonth\tmemberActors\treplies\tquotes\treposts\tlikes\tthread_root\tauthorHops\tauthorTrustRank\ttext_known"
+        )?;
+        for (i, r) in op.iter().enumerate() {
+            writeln!(
+                f,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                i + 1,
+                e(r.score),
+                r.uri,
+                r.author,
+                r.month,
+                r.actors,
+                r.kinds[0],
+                r.kinds[1],
+                r.kinds[2],
+                r.kinds[3],
+                r.thread.as_deref().unwrap_or("-"),
+                hops_s(&r.author),
+                rank_of(&r.author),
+                u8::from(r.text_known)
+            )?;
+        }
+        f.flush()?;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("outside-threads.tsv"))?);
+        writeln!(f, "rank\tscore\troot\tauthor\tmonth\tposts\tmemberActors\tauthorHops\tauthorTrustRank\troot_known")?;
+        for (i, t) in ot.iter().enumerate() {
+            writeln!(
+                f,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                i + 1,
+                e(t.score),
+                t.root,
+                t.author,
+                t.month,
+                t.posts,
+                t.actors,
+                hops_s(&t.author),
+                rank_of(&t.author),
+                u8::from(t.root_known)
+            )?;
+        }
+        f.flush()?;
+        let o = &cfg.rank.outside;
+        let mut authors: Vec<&str> = op.iter().map(|r| r.author.as_str()).chain(ot.iter().map(|t| t.author.as_str())).collect();
+        authors.sort_unstable();
+        authors.dedup();
+        let in_log = pop.dids.iter().enumerate().filter(|(i, _)| c.in_cluster[*i]).count();
+        let fetched = pop.dids.iter().enumerate().filter(|(i, _)| c.in_cluster[*i] && pop.fetched[*i]).count();
+        let oc = &ocounts;
+        outside_meta = Some(json!({
+            "rule": "posts by accounts outside the cluster (not a member, not a seed, not the show, not excluded), scored only by the cluster's own actions (members and seeds, each once at its strongest action, weighted by trust); threads rooted on such posts; counts only, never who acted",
+            "limits": { "minMemberActors": o.min_member_actors, "maxPerAuthor": o.max_per_author, "minHops": o.min_hops, "top": o.top },
+            "cluster": { "given": c.given, "handlesIgnored": c.handles_ignored, "accounts": c.dids.len(), "inLog": in_log, "fetched": fetched },
+            "hops": "breadth-first from the seeds over the follows in the log; - is no known path; a known distance can overstate the true one, never understate it",
+            "counts": {
+                "actionsCounted": oc.actions,
+                "postsScored": oc.posts_scored,
+                "postsBelowFloor": oc.posts_below_floor,
+                "postsNearerThanMinHops": oc.posts_nearer,
+                "postsOverAuthorCap": oc.posts_over_cap,
+                "postsWritten": op.len(),
+                "threadsScored": oc.threads_scored,
+                "threadsRootedInCluster": oc.threads_rooted_in_cluster,
+                "threadsBelowFloor": oc.threads_below_floor,
+                "threadsNearerThanMinHops": oc.threads_nearer,
+                "threadsOverAuthorCap": oc.threads_over_cap,
+                "threadsWritten": ot.len(),
+                "authorsWritten": authors.len(),
+                "authorsWithoutKnownHops": authors.iter().filter(|a| hop_of(a).is_none()).count(),
+            },
+        }));
+    }
 
     let unfetched: BTreeMap<String, f64> = trust.iter().map(|(m, t)| (m.to_string(), pop.unfetched_share(t))).collect();
     let mean_unfetched = unfetched.values().sum::<f64>() / unfetched.len().max(1) as f64;
@@ -718,6 +1071,10 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
         "followers": followers,
         "warnings": warnings,
     });
+    let mut meta = meta;
+    if let Some(o) = outside_meta {
+        meta["outside"] = o;
+    }
     std::fs::write(out.join("rank.json"), serde_json::to_string_pretty(&meta)? + "\n")?;
 
     for w in &warnings {
@@ -725,5 +1082,6 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
     }
     let solved: Vec<Month> = how.iter().filter(|x| x.1).map(|x| x.0).collect();
     let reused: Vec<Month> = how.iter().filter(|x| !x.1).map(|x| x.0).collect();
-    Ok(RankOutcome { out, posts: posts.len(), threads: threads.len(), solved, reused })
+    let outside = outside.as_ref().map(|(p, t)| (p.len(), t.len()));
+    Ok(RankOutcome { out, posts: posts.len(), threads: threads.len(), solved, reused, outside })
 }

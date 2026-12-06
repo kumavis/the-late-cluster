@@ -141,6 +141,10 @@ few that look the same, profiles and follow lists, are deliberately fetched fres
 window: a profile is where an account says not to be quoted, and that must be current.
 Collection keeps `collection.profileReserve` (250) requests back from the baseline sample so
 the profile checks at the end always fit the budget.
+`api.getProfiles(client, actors, { fresh: true })` reads no profile from the cache (the answers are
+still written); the scrape itself does not use it, `npm run trust:lanes` (packages/trust, "Trust
+lanes") does, together with `collect.js`'s exported `slimProfile` and `privateProfile`, to build
+skeletons for threads outside the digest with this package's own code.
 
 A post record holds: `uri`, `url` (bsky.app), `authorDid`, `handle`, `displayName`, `text`,
 `createdAt`, `indexedAt`, `time` (effective time: `createdAt` unless it disagrees with

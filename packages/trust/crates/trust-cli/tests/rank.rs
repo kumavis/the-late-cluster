@@ -443,3 +443,235 @@ fn bad_windows_are_refused() {
     assert_eq!(run(&["--month", "2026-3"]), 2);
     assert_eq!(run(&["--month", "2026-03", "--label", "../x"]), 1);
 }
+
+// --- the outside ranking (`--members`) --------------------------------------------------------
+
+const M1: &str = "did:plc:m1m1m1m1m1m1m1m1m1m1m1m1"; // members
+const M2: &str = "did:plc:m2m2m2m2m2m2m2m2m2m2m2m2";
+const M3: &str = "did:plc:m3m3m3m3m3m3m3m3m3m3m3m3";
+const N: &str = "did:plc:nnnnnnnnnnnnnnnnnnnnnnnn"; // fetched, followed by the seed, not a member
+const O1: &str = "did:plc:o1o1o1o1o1o1o1o1o1o1o1o1"; // outside: two hops (S -> M1 -> O1)
+const O2: &str = "did:plc:o2o2o2o2o2o2o2o2o2o2o2o2"; // outside: no known path
+const O3: &str = "did:plc:o3o3o3o3o3o3o3o3o3o3o3o3"; // outside: one hop (S -> O3)
+const O4: &str = "did:plc:o4o4o4o4o4o4o4o4o4o4o4o4"; // outside, replying in a member's thread
+const SH: &str = "did:plc:shshshshshshshshshshshsh"; // the show, by config
+
+/// A world for the outside ranking. Every action is in March 2026.
+fn outside_world(name: &str) -> World {
+    let dir = tempdir(name);
+    let log = dir.join("log");
+    let t = "2026-03-05T00:00:00Z";
+    let (o1a, o1b, o1c, o2a, o2b, o3a, o4, m1a, z1, sh1) = (
+        uri(O1, "o1a"),
+        uri(O1, "o1b"),
+        uri(O1, "o1c"),
+        uri(O2, "o2a"),
+        uri(O2, "o2b"),
+        uri(O3, "o3a"),
+        uri(O4, "o4"),
+        uri(M1, "m1a"),
+        uri(Z, "z1"),
+        uri(SH, "sh1"),
+    );
+    let mut s = Repo::new(S);
+    for (i, d) in [M1, M2, M3, N, O3].iter().enumerate() {
+        s.add("app.bsky.graph.follow", &format!("f{i}"), follow(d, "2025-12-01T00:00:00Z"));
+    }
+    s.add("app.bsky.feed.like", "l1", like(&o2b, t));
+    let mut m1 = Repo::new(M1);
+    m1.add("app.bsky.graph.follow", "f1", follow(O1, "2025-12-01T00:00:00Z"));
+    m1.add("app.bsky.graph.follow", "f2", follow(S, "2025-12-01T00:00:00Z"));
+    m1.add("app.bsky.feed.post", "m1a", map(post("a member's post", "2026-03-01T00:00:00Z")));
+    m1.add("app.bsky.feed.post", "r1", reply("yes", t, &o1a, &o1a));
+    let mut m2 = Repo::new(M2);
+    m2.add("app.bsky.graph.follow", "f1", follow(S, "2025-12-01T00:00:00Z"));
+    m2.add("app.bsky.feed.post", "r1", reply("and you", t, &m1a, &o4));
+    m2.add("app.bsky.feed.like", "lm", like(&m1a, t));
+    let mut m3 = Repo::new(M3);
+    m3.add("app.bsky.graph.follow", "f1", follow(S, "2025-12-01T00:00:00Z"));
+    m3.add("app.bsky.feed.like", "lm", like(&m1a, t));
+    let mut n = Repo::new(N);
+    n.add("app.bsky.graph.follow", "f1", follow(S, "2025-12-01T00:00:00Z"));
+    n.add("app.bsky.feed.like", "l1", like(&o1a, t));
+    n.add("app.bsky.feed.like", "l2", like(&o2a, t));
+    n.add("app.bsky.feed.like", "l3", like(&m1a, t));
+    // M1 replied to o1a (above); M1, M2 and M3 act on the rest.
+    for (k, r) in [("m1", &mut m1), ("m2", &mut m2), ("m3", &mut m3)] {
+        if k != "m1" {
+            r.add("app.bsky.feed.like", "a1", like(&o1a, t));
+        }
+        r.add("app.bsky.feed.repost", "b1", repost(&o1b, t));
+        r.add("app.bsky.feed.like", "c1", like(&o1c, t));
+        if k != "m3" {
+            r.add("app.bsky.feed.like", "d1", like(&o2a, t)); // two members only: under the floor
+        }
+        r.add("app.bsky.feed.like", "e1", like(&o2b, t));
+        r.add("app.bsky.feed.like", "f1x", like(&o3a, t));
+        if k != "m2" {
+            r.add("app.bsky.feed.like", "g1", like(&o4, t)); // with M2's reply, three members
+        }
+        r.add("app.bsky.feed.like", "h1", like(&z1, t));
+        r.add("app.bsky.feed.like", "i1", like(&sh1, t));
+    }
+    for r in [s, m1, m2, m3, n] {
+        extract(&dir, &log, &r);
+    }
+    let seeds = dir.join("seeds.txt");
+    std::fs::write(&seeds, format!("{S}\n")).unwrap();
+    let ex_z = dir.join("ex-z.txt");
+    std::fs::write(&ex_z, format!("{Z}\n")).unwrap();
+    let members = dir.join("membership.json");
+    std::fs::write(
+        &members,
+        format!(
+            r#"{{ "format": "late-cluster-membership/1", "seeds": [{{ "did": "{S}", "handle": "s.example" }}], "members": [{{ "did": "{M1}" }}, {{ "did": "{M2}" }}, {{ "did": "{M3}" }}, {{ "did": "{S}" }}] }}"#
+        ),
+    )
+    .unwrap();
+    World { log, seeds: seeds.to_str().unwrap().into(), ex_z: ex_z.to_str().unwrap().into(), ex_x: String::new(), dir }
+}
+
+fn outside_config(w: &World, name: &str, edit: impl FnOnce(&mut serde_json::Value)) -> String {
+    let show = w.dir.join("show-sh.json");
+    std::fs::write(&show, format!(r#"{{ "bluesky": {{ "did": "{SH}" }} }}"#)).unwrap();
+    config_with(w, name, |v| {
+        v["show"] = serde_json::json!({ "path": show.to_str().unwrap() });
+        edit(v);
+    })
+}
+
+fn members_arg(w: &World) -> String {
+    w.dir.join("membership.json").to_str().unwrap().to_string()
+}
+
+#[test]
+fn outside_lists_non_members_scored_by_the_cluster_alone_with_floor_cap_and_hops() {
+    let w = outside_world("rank-outside");
+    let cfg = outside_config(&w, "trust.json", |_| {});
+    let m = members_arg(&w);
+    let (out, _) = w.rank(&["--month", "2026-03", "--members", &m, "--config", &cfg, "--label", "o"]);
+    assert!(out.contains("outside the cluster, 5 posts and 4 threads"), "{out}");
+    let dir = w.log.join("rank/o");
+    let mar = w.t("2026-03");
+    let posts = tsv(&dir.join("outside.tsv"));
+    let uris: BTreeMap<String, &BTreeMap<String, String>> = posts.iter().map(|r| (r["uri"].clone(), r)).collect();
+    let want = [uri(O1, "o1a"), uri(O1, "o1b"), uri(O2, "o2b"), uri(O3, "o3a"), uri(O4, "o4")];
+    assert_eq!(uris.keys().cloned().collect::<Vec<_>>(), {
+        let mut v = want.to_vec();
+        v.sort();
+        v
+    });
+
+    // o1a: M1's reply (3) and M2's and M3's likes; N's like is not the cluster's.
+    let o1a = uris[&uri(O1, "o1a")];
+    close(&o1a["score"], 3.0 * mar[M1] + mar[M2] + mar[M3]);
+    assert_eq!((o1a["memberActors"].as_str(), o1a["replies"].as_str(), o1a["likes"].as_str()), ("3", "1", "2"));
+    assert_eq!(o1a["thread_root"], uri(O1, "o1a"));
+    // o2b: the seed counts as the cluster too.
+    close(&uris[&uri(O2, "o2b")]["score"], mar[S] + mar[M1] + mar[M2] + mar[M3]);
+    assert_eq!(uris[&uri(O2, "o2b")]["memberActors"], "4");
+
+    // Hops: S -> M1 -> O1 is 2, S -> O3 is 1, O2 and O4 have no known path.
+    let hops = |u: &str| uris[u]["authorHops"].clone();
+    assert_eq!(
+        (hops(&uri(O1, "o1a")), hops(&uri(O3, "o3a")), hops(&uri(O2, "o2b")), hops(&uri(O4, "o4"))),
+        ("2".into(), "1".into(), "-".into(), "-".into())
+    );
+    // The author's rank is accounts.tsv's.
+    let accounts = tsv(&dir.join("accounts.tsv"));
+    assert_eq!(o1a["authorTrustRank"], find(&accounts, "did", O1).expect("O1 has trust")["rank"]);
+
+    // Members, the excluded account and the show are not outside; o2a had two members; O1's third
+    // post (likes only, the weakest) is over the cap of two per author.
+    for u in [uri(M1, "m1a"), uri(Z, "z1"), uri(SH, "sh1"), uri(O2, "o2a"), uri(O1, "o1c")] {
+        assert!(!uris.contains_key(&u), "{u}");
+    }
+    assert!(find(&tsv(&dir.join("posts.tsv")), "uri", &uri(M1, "m1a")).is_some(), "the main ranking is unchanged");
+    assert!(find(&tsv(&dir.join("posts.tsv")), "uri", &uri(O1, "o1c")).is_some());
+
+    // Threads: o4 sits in M1's thread, so it is listed as a post and not as a thread.
+    let threads = tsv(&dir.join("outside-threads.tsv"));
+    assert_eq!(uris[&uri(O4, "o4")]["thread_root"], uri(M1, "m1a"));
+    assert!(threads.iter().all(|t| t["author"] != M1 && t["root"] != uri(M1, "m1a")));
+    let t1 = find(&threads, "root", &uri(O1, "o1a")).unwrap();
+    assert_eq!((t1["memberActors"].as_str(), t1["root_known"].as_str(), t1["authorHops"].as_str()), ("3", "1", "2"));
+    assert_eq!(threads.iter().filter(|t| t["author"] == O1).count(), 2, "the cap holds for threads too");
+
+    // threads.tsv gains the cluster's share of each thread's actors and the author's hops: M1's
+    // thread has M2, M3 and N on m1a and M1, M2 and M3 on o4.
+    let main = find(&tsv(&dir.join("threads.tsv")), "root", &uri(M1, "m1a")).cloned().unwrap();
+    assert_eq!((main["actors"].as_str(), main["memberActors"].as_str(), main["authorHops"].as_str()), ("4", "3", "1"));
+
+    // Who acted is never written: no actor's DID in either file (M1 appears only as o4's root).
+    for f in ["outside.tsv", "outside-threads.tsv"] {
+        let text = std::fs::read_to_string(dir.join(f)).unwrap();
+        for d in [S, M2, M3, N, Z, SH] {
+            assert!(!text.contains(d), "{f} names {d}");
+        }
+    }
+    let meta = meta(&dir);
+    let o = &meta["outside"];
+    let text = o.to_string();
+    assert!(!text.contains("did:"), "rank.json's outside section names nobody: {text}");
+    assert_eq!(o["counts"]["postsOverAuthorCap"], 1);
+    assert_eq!(o["counts"]["postsBelowFloor"], 1, "o2a");
+    assert_eq!(o["counts"]["threadsRootedInCluster"], 1, "o4's thread is M1's");
+    assert_eq!(o["counts"]["postsWritten"], 5);
+    assert_eq!(o["counts"]["authorsWithoutKnownHops"], 2);
+    assert_eq!(o["cluster"]["given"], 4);
+    assert_eq!(o["limits"], serde_json::json!({ "minMemberActors": 3, "maxPerAuthor": 2, "minHops": 0, "top": 300 }));
+}
+
+#[test]
+fn outside_min_hops_drops_near_authors_and_keeps_unknown_ones() {
+    let w = outside_world("rank-outside-hops");
+    let cfg = outside_config(&w, "trust-hops.json", |v| v["rank"]["outside"]["minHops"] = 2.into());
+    let m = members_arg(&w);
+    w.rank(&["--month", "2026-03", "--members", &m, "--config", &cfg, "--label", "h"]);
+    let dir = w.log.join("rank/h");
+    let posts = tsv(&dir.join("outside.tsv"));
+    assert!(find(&posts, "uri", &uri(O3, "o3a")).is_none(), "one hop is nearer than two");
+    assert!(find(&posts, "uri", &uri(O1, "o1a")).is_some(), "two hops is not");
+    assert!(find(&posts, "uri", &uri(O2, "o2b")).is_some(), "no known path is kept");
+    assert_eq!(meta(&dir)["outside"]["counts"]["postsNearerThanMinHops"], 1);
+    let ranks: Vec<String> = posts.iter().map(|r| r["rank"].clone()).collect();
+    assert_eq!(ranks, (1..=posts.len()).map(|i| i.to_string()).collect::<Vec<_>>());
+}
+
+#[test]
+fn outside_is_deterministic_takes_a_did_list_and_is_absent_without_members() {
+    let w = outside_world("rank-outside-det");
+    let cfg = outside_config(&w, "trust.json", |_| {});
+    let m = members_arg(&w);
+    let files = ["outside.tsv", "outside-threads.tsv", "rank.json", "posts.tsv"];
+    let read = |label: &str| files.iter().map(|f| std::fs::read(w.log.join(format!("rank/{label}/{f}"))).unwrap()).collect::<Vec<_>>();
+    w.rank(&["--month", "2026-03", "--members", &m, "--config", &cfg, "--label", "a"]);
+    let first = read("a");
+    w.rank(&["--month", "2026-03", "--members", &m, "--config", &cfg, "--label", "a"]);
+    assert_eq!(read("a"), first, "byte-identical");
+
+    // A plain DID-per-line file gives the same lists.
+    let txt = w.dir.join("members.txt");
+    std::fs::write(&txt, format!("# the cluster\n{M1}\n{M2}\n{M3}\n")).unwrap();
+    w.rank(&["--month", "2026-03", "--members", txt.to_str().unwrap(), "--config", &cfg, "--label", "b"]);
+    assert_eq!(read("b")[..2], first[..2]);
+
+    // Without --members nothing about the outside is written.
+    w.rank(&["--month", "2026-03", "--config", &cfg, "--label", "c"]);
+    assert!(!w.log.join("rank/c/outside.tsv").exists() && !w.log.join("rank/c/outside-threads.tsv").exists());
+    assert!(meta(&w.log.join("rank/c")).get("outside").is_none());
+    let head = std::fs::read_to_string(w.log.join("rank/c/threads.tsv")).unwrap();
+    assert!(head.starts_with("rank\tscore\troot\tauthor\tmonth\tposts\tactors\troot_known\n"), "threads.tsv as before");
+    assert_eq!(std::fs::read(w.log.join("rank/c/posts.tsv")).unwrap(), first[3], "posts.tsv does not depend on --members");
+
+    // --all-months ranks the outside month by month, as the main lists.
+    w.rank(&["--all-months", "--members", &m, "--config", &cfg, "--label", "all"]);
+    let all = tsv(&w.log.join("rank/all/outside.tsv"));
+    assert!(!all.is_empty() && all.iter().all(|r| r["month"] == "2026-03"), "{all:?}");
+
+    // A members file with neither array is refused.
+    let bad = w.dir.join("bad.json");
+    std::fs::write(&bad, r#"{ "accounts": [] }"#).unwrap();
+    let (code, _, err) = trust(&["rank", "--dir", w.l(), "--seeds", &w.seeds, "--month", "2026-03", "--members", bad.to_str().unwrap()]);
+    assert_eq!(code, 1, "{err}");
+}

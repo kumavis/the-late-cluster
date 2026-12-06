@@ -100,11 +100,35 @@ pub struct Rank {
     /// At most this many threads by one root author in `threads.tsv`; 0 is no cap.
     #[serde(default)]
     pub max_per_author: usize,
+    /// The outside ranking (`trust rank --members`).
+    #[serde(default)]
+    pub outside: RankOutside,
 }
 
 impl Default for Rank {
     fn default() -> Self {
-        Rank { top: 1000, per_month: 300, accounts: 1000, max_per_author: 0 }
+        Rank { top: 1000, per_month: 300, accounts: 1000, max_per_author: 0, outside: RankOutside::default() }
+    }
+}
+
+/// `rank.outside`: the guards on the posts and threads by accounts outside the cluster.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct RankOutside {
+    /// At least this many distinct accounts of the cluster acted on a post (or thread).
+    pub min_member_actors: usize,
+    /// At most this many posts (and threads) by one author; 0 is no cap.
+    pub max_per_author: usize,
+    /// Leave out authors known to be nearer than this many follow hops from the seeds; 0 is off.
+    pub min_hops: u32,
+    /// Posts and threads written.
+    pub top: usize,
+}
+
+impl Default for RankOutside {
+    fn default() -> Self {
+        RankOutside { min_member_actors: 3, max_per_author: 2, min_hops: 0, top: 300 }
     }
 }
 
@@ -234,6 +258,9 @@ impl Config {
         if self.rank.top == 0 || self.rank.per_month == 0 {
             bail!("rank.top and rank.perMonth must be at least 1");
         }
+        if self.rank.outside.top == 0 || self.rank.outside.min_member_actors == 0 {
+            bail!("rank.outside.top and rank.outside.minMemberActors must be at least 1");
+        }
         if self.crawl.stable_top == 0 || self.crawl.stable_rounds == 0 {
             bail!("crawl.stableTop and crawl.stableRounds must be at least 1");
         }
@@ -290,6 +317,8 @@ mod tests {
         assert_eq!(c.rank.per_month, 300);
         assert_ne!(c.hash, 0);
         assert_eq!(c.rank.max_per_author, 0, "the author cap is off by default");
+        let o = &c.rank.outside;
+        assert_eq!((o.min_member_actors, o.max_per_author, o.min_hops, o.top), (3, 2, 0, 300));
         assert_eq!(c.frontier.stop_share, 0.0, "the share stop is off; ranking stability stops the crawl");
         assert_eq!((c.crawl.stable_top, c.crawl.stable_rounds), (200, 2));
         assert_eq!((c.crawl.stable_overlap, c.crawl.stable_spearman), (0.95, 0.98));

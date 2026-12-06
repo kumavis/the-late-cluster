@@ -53,7 +53,14 @@
     "top": 1000,
     "perMonth": 300,
     "accounts": 1000,
-    "maxPerAuthor": 0
+    "maxPerAuthor": 0,
+    "outside": {
+      "$comment": "trust rank --members <membership.json>: outside.tsv and outside-threads.tsv, the posts (and threads rooted) by accounts that are not in the cluster (not a member, not a seed, not the show, not excluded), scored only by the cluster's own actions on them (members and seeds, each once at its strongest action, weighted by trust as above). minMemberActors: at least this many distinct cluster accounts acted on it, so one fan cannot carry a post. maxPerAuthor: at most this many posts, and threads, by one author (0: no cap). minHops: when above 0, leave out authors known to be fewer than this many follow hops from the seeds (an author with no known path is kept). top: rows written to each file.",
+      "minMemberActors": 3,
+      "maxPerAuthor": 2,
+      "minHops": 0,
+      "top": 300
+    }
   },
   "crawl": {
     "$comment": "trust crawl: fetch the seeds, solve, fetch the frontier, and repeat until the ranking is stable. After each round's solve the top stableTop accounts of the month are compared with the previous round's (kept in <dir>/crawl-top.tsv, so a resumed crawl compares with the last run): a round is stable when at least stableOverlap of them are in both and Spearman's rho on those is at least stableSpearman; the crawl stops after stableRounds stable rounds running (a round that fetched no new repo is not counted either way). It also stops when frontier.stopShare is set and reached, the budget is spent, the rounds run out or nothing is left to fetch. maxRepos: the budget of repos attempted over the whole crawl (each round's fetch keeps fetch's politeness). maxRounds: fetch-and-solve rounds at most.",
