@@ -355,7 +355,10 @@ at the frames and gives a verdict per segment, each change routed to whoever own
 
 The tools build a preview and check every cited post against the network once more. The
 tool then shows each wordless or pictorial stretch the experiment names to a cold viewer, as
-frames and nothing else, and records what the viewer says happened. A reviewer fills in the
+frames and nothing else, and records what the viewer says happened. Stills cannot show a change of pace, a
+look or a sound. Whoever names the stretches makes each set span a cause and its effect (frames
+before a door opens and after it), and the final reviewer marks a stretch that only works in
+motion as not measurable from stills rather than scoring it on them. A reviewer fills in the
 scorecard and writes the episode into the ledger. A send-back at any review is a valid
 result: it names the stage that can fix it, and the run returns there.
 

@@ -153,5 +153,11 @@ look at each one.
 - Is the punch's picture on screen at the punch?
 - Is there any text that is not being spoken and is more than a glance?
 - Is anything unreadable, overlapping, under the captions, or showing through without a black fill?
+- **Depth.** Is anything cut off by something that is not actually in front of it? Does anything show
+  through a gap that should end in something nearer (a far skyline down a side street that should
+  close)? Draw what hides a thing, or move the thing.
+- **Nothing moves on its own** unless the script asks for it. Puppets have no hands, so an object
+  that has to change place does it across a cut. Something that slides by itself when nothing calls
+  for it reads as a mistake.
 - **Shoot the credits too.** They must name the real accounts whose personas were played and say that
   every voice is synthesized (Article 4, R9). Credits are the easiest thing to leave unchecked.

@@ -58,8 +58,10 @@ Because the previous aired episode is a special that featured nobody and used no
 things about the next run are not as usual. The people rules find no speakers in the previous
 episode, so the tool bars nobody; the eight who spoke in `002-2026-w47` were last on screen one
 aired episode ago. And the scraper's default window starts when the special aired, though
-nothing the community posted since `002-2026-w47`'s window has been on the show. Both are in
-the special's record under "How to use this entry"; put them to the project manager.
+nothing the community posted since `002-2026-w47`'s window has been on the show. The owner
+ruled on both on 6 December 2026 ([register](register.md)): the special counts as the eight's
+rest, and they are preferred against rather than barred; the default window stands, and may be
+widened back if it is thin.
 
 ## Giving a verdict: fresh, turned or repeat
 

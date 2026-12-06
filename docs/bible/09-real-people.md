@@ -75,9 +75,13 @@ but (it's already running)"); the show no longer does. A puppet of a real accoun
 opinion, belief, preference, confession, agreement, criticism, fact about themselves or reaction to
 anyone that they didn't publish.
 
-**The show's own characters are free** to speak, set up, react and joke around real posts. They never
-restate, paraphrase or summarise a real person's view in words that person did not use: Larry may say
-"norvid posted this on Tuesday", not "norvid thinks the simcluster is a city".
+**The show's own characters are free** to speak, set up, react, joke around real posts, and
+interpret anyone in their own words (the owner's ruling, 6 December 2026). Larry may say "norvid
+posted this on Tuesday", and he may say "as I read it, norvid thinks the simcluster is a city": that
+is Larry's reading, heard in Larry's voice. Three limits keep it from becoming words in someone's
+mouth: the reading is never put in quotation marks, on a card or in their puppet's voice; a real line
+is never staged straight after it so that the person seems to confirm it (R4); and it is held to the
+same rules as any joke about them (R5 to R7, R10), and states no fact about them that is not true.
 
 **Tags and records.** Every line spoken by a puppet of a real account carries a source comment and
 its occasion:
@@ -338,7 +342,8 @@ For every episode, before approving. Any "no" is a send-back.
    count. Every performed line passes the occasion test (R4): the show's setup line, compared with
    the original prompt recorded in `sources.json`, is the same kind of prompt, with the same function
    and meaning; nothing answers what it wasn't answering, and nothing is stitched from unrelated
-   conversations. House characters never paraphrase a real person's view.
+   conversations. A house character's reading of someone is plainly the character's: never quoted,
+   carded or put in a puppet's voice, and never answered by a real line that seems to confirm it.
 4. No invented post, quote, event or number is attributed to a real person.
 5. Every invented handle or URL fails to resolve and is not on a real TLD.
 6. No out-of-bounds topic appears, even in a ticker, a map label or a chyron.
