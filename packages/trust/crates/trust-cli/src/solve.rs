@@ -23,6 +23,8 @@ pub struct Population {
     pub fetchable: Vec<bool>,
     pub seeds: Vec<u32>,
     pub notes: Vec<String>,
+    /// Excluded DIDs from the lists, for accounts the log has never seen.
+    pub excluded_dids: BTreeSet<String>,
 }
 
 impl Population {
@@ -75,7 +77,15 @@ impl Population {
         let excluded: Vec<bool> = dids.par_iter().map(|d| excluded_did(d)).collect();
         let fetched: Vec<bool> = dids.iter().map(|d| log.repos.get(d).is_some_and(|r| r.fetched())).collect();
         let fetchable: Vec<bool> = dids.iter().map(|d| !log.repos.get(d).is_some_and(|r| r.settled())).collect();
-        Ok(Population { dids, excluded, fetched, fetchable, seeds: seed_ids, notes })
+        Ok(Population { dids, excluded, fetched, fetchable, seeds: seed_ids, notes, excluded_dids: ex_dids })
+    }
+
+    /// Is this DID excluded: by id when the log knows it, else by the lists.
+    pub fn is_excluded_did(&self, log: &Log, did: &str) -> bool {
+        match log.accounts.get(did) {
+            Some(id) if (id as usize) < self.excluded.len() => self.excluded[id as usize],
+            _ => self.excluded_dids.contains(did),
+        }
     }
 
     pub fn n(&self) -> usize {
@@ -92,7 +102,8 @@ impl Population {
 
     /// Σ trust on accounts whose own repo is not in the log.
     pub fn unfetched_share(&self, t: &[f64]) -> f64 {
-        t.iter().zip(&self.fetched).filter(|(_, f)| !**f).map(|(x, _)| x).sum()
+        // `+ 0.0`: an empty float sum is -0.0, which prints as "-0.0%".
+        t.iter().zip(&self.fetched).filter(|(_, f)| !**f).map(|(x, _)| x).sum::<f64>() + 0.0
     }
 }
 
@@ -238,11 +249,53 @@ pub struct SolveArgs {
     pub top: usize,
 }
 
-fn trust_dir(log: &Log) -> PathBuf {
+pub fn trust_dir(log: &Log) -> PathBuf {
     log.dir.join("trust")
 }
 
-fn write_bin(path: &PathBuf, t: &[f64]) -> Result<()> {
+/// What a month's trust vector depends on besides the month itself: the config file, the log
+/// (its three append-only tables grow with every committed repo, so their lengths change
+/// whenever the log does), the seeds and the exclusions. Written next to each `.bin` as
+/// `<month>.key`; a `.bin` whose key differs is stale.
+pub fn freshness_key(cfg: &Config, log: &Log, pop: &Population) -> String {
+    let mut bytes: Vec<u8> = vec![];
+    bytes.extend_from_slice(&cfg.hash.to_le_bytes());
+    for f in ["accounts.tsv", "subjects.tsv", "repos.tsv"] {
+        let len = std::fs::metadata(log.dir.join(f)).map(|m| m.len()).unwrap_or(0);
+        bytes.extend_from_slice(&len.to_le_bytes());
+    }
+    bytes.extend_from_slice(&(pop.n() as u64).to_le_bytes());
+    let mut seeds: Vec<&str> = pop.seeds.iter().map(|&s| pop.dids[s as usize].as_str()).collect();
+    seeds.sort_unstable();
+    for s in seeds {
+        bytes.extend_from_slice(s.as_bytes());
+        bytes.push(0);
+    }
+    bytes.push(1);
+    for (i, x) in pop.excluded.iter().enumerate() {
+        if *x {
+            bytes.extend_from_slice(&(i as u64).to_le_bytes());
+        }
+    }
+    format!("{:016x}", crate::config::fnv1a(&bytes))
+}
+
+pub fn write_key(log: &Log, m: Month, key: &str) -> Result<()> {
+    let p = trust_dir(log).join(format!("{m}.key"));
+    std::fs::write(&p, format!("{key}\n")).with_context(|| format!("writing {}", p.display()))
+}
+
+/// The stored vector for `m`, if its key matches and its length fits the population.
+pub fn fresh_vector(log: &Log, m: Month, key: &str, n: usize) -> Option<Vec<f64>> {
+    let dir = trust_dir(log);
+    let k = std::fs::read_to_string(dir.join(format!("{m}.key"))).ok()?;
+    if k.trim() != key {
+        return None;
+    }
+    read_bin(&dir.join(format!("{m}.bin"))).filter(|t| t.len() == n)
+}
+
+pub fn write_bin(path: &PathBuf, t: &[f64]) -> Result<()> {
     let mut bytes = Vec::with_capacity(t.len() * 8);
     for x in t {
         bytes.extend_from_slice(&x.to_le_bytes());
@@ -250,7 +303,7 @@ fn write_bin(path: &PathBuf, t: &[f64]) -> Result<()> {
     std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
 }
 
-fn read_bin(path: &PathBuf) -> Option<Vec<f64>> {
+pub fn read_bin(path: &PathBuf) -> Option<Vec<f64>> {
     let b = std::fs::read(path).ok()?;
     if b.len() % 8 != 0 {
         return None;
@@ -266,7 +319,7 @@ pub fn ranked(pop: &Population, t: &[f64], top: usize, filter: impl Fn(usize) ->
     ids
 }
 
-fn write_top(path: &PathBuf, log: &Log, pop: &Population, t: &[f64], top: usize) -> Result<()> {
+pub fn write_top(path: &PathBuf, log: &Log, pop: &Population, t: &[f64], top: usize) -> Result<()> {
     let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
     writeln!(out, "rank\tdid\thandle\ttrust\tfetched\tseed")?;
     for (r, i) in ranked(pop, t, top, |_| true).into_iter().enumerate() {
@@ -350,6 +403,7 @@ pub fn run(cfg: &Config, log: &Log, args: &SolveArgs) -> Result<()> {
         ),
     };
     let mut warm_multi: Option<Vec<f64>> = None;
+    let key = freshness_key(cfg, log, &pop);
     for m in targets {
         let started = Instant::now();
         let g = graphs.month(m)?;
@@ -357,6 +411,7 @@ pub fn run(cfg: &Config, log: &Log, args: &SolveArgs) -> Result<()> {
         let unfetched = pop.unfetched_share(&s.t);
         write_bin(&dir.join(format!("{m}.bin")), &s.t)?;
         write_top(&dir.join(format!("{m}.tsv")), log, &pop, &s.t, args.top)?;
+        write_key(log, m, &key)?;
         let mut extra = String::new();
         if args.per_seed {
             let k = pop.seeds.len();
@@ -392,7 +447,7 @@ pub fn run(cfg: &Config, log: &Log, args: &SolveArgs) -> Result<()> {
     Ok(())
 }
 
-fn pre_trust_checked(pop: &Population) -> Result<Vec<f64>> {
+pub fn pre_trust_checked(pop: &Population) -> Result<Vec<f64>> {
     let p = pop.pre_trust();
     if p.iter().sum::<f64>() <= 0.0 {
         bail!("no seeds");

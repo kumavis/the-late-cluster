@@ -61,6 +61,33 @@ pub struct Fetch {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rank {
+    pub top: usize,
+    pub per_month: usize,
+    pub accounts: usize,
+}
+
+impl Default for Rank {
+    fn default() -> Self {
+        Rank { top: 1000, per_month: 300, accounts: 1000 }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Crawl {
+    pub max_repos: usize,
+    pub max_rounds: usize,
+}
+
+impl Default for Crawl {
+    fn default() -> Self {
+        Crawl { max_repos: 200, max_rounds: 8 }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct OptOut {
     pub path: String,
 }
@@ -74,7 +101,14 @@ pub struct Config {
     pub solve: Solve,
     pub frontier: Frontier,
     pub fetch: Fetch,
+    #[serde(default)]
+    pub rank: Rank,
+    #[serde(default)]
+    pub crawl: Crawl,
     pub opt_out: OptOut,
+    /// FNV-1a 64 of the config file's bytes: part of every trust vector's freshness key.
+    #[serde(skip)]
+    pub hash: u64,
     /// The folder the config file is in; relative paths in it resolve from here.
     #[serde(skip)]
     pub dir: PathBuf,
@@ -90,6 +124,7 @@ impl Config {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let mut c: Config = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         c.dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        c.hash = fnv1a(text.as_bytes());
         c.validate()?;
         Ok(c)
     }
@@ -105,9 +140,22 @@ impl Config {
         if self.time.window_days <= 0.0 || self.time.half_life_days <= 0.0 {
             bail!("time.windowDays and time.halfLifeDays must be positive");
         }
+        if self.rank.top == 0 || self.rank.per_month == 0 {
+            bail!("rank.top and rank.perMonth must be at least 1");
+        }
         check_user_agent(&self.fetch.user_agent)?;
         Ok(())
     }
+}
+
+/// FNV-1a, 64-bit: a stable fingerprint (not a security hash) for freshness keys.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 /// The User-Agent must stay generic: refuse one that names the show.
@@ -136,6 +184,8 @@ mod tests {
         assert_eq!(c.fetch.max_repos, 20);
         assert!(c.opt_out_path().ends_with("scraper/config/optout.json"));
         assert!(c.opt_out_path().exists());
+        assert_eq!(c.rank.per_month, 300);
+        assert_ne!(c.hash, 0);
     }
 
     #[test]

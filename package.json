@@ -31,6 +31,7 @@
     "media": "node packages/scraper/bin/media.mjs",
     "sources": "node packages/scraper/bin/sources.mjs",
     "trust": "cargo run --release --quiet --manifest-path packages/trust/Cargo.toml --bin trust --",
+    "trust:compare": "node packages/trust/bin/compare.mjs",
     "bot": "node --env-file-if-exists=.secrets packages/bot/bin/bot.mjs",
     "produce": "node --env-file-if-exists=.secrets packages/writers-room/bin/produce.mjs",
     "terraform": "node --env-file-if-exists=.secrets scripts/terraform.mjs",

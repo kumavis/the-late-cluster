@@ -345,9 +345,26 @@ pub struct FetchArgs {
     pub excluded_handles: BTreeSet<String>,
 }
 
-/// Fetch, extract and commit. Prints the pilot report and returns how many repos failed.
-pub async fn run(cfg: &Config, log: &mut Log, args: FetchArgs) -> Result<usize> {
+/// What one fetch did.
+#[derive(Clone, Debug, Default)]
+pub struct FetchSummary {
+    /// Repos asked for (the budget spent).
+    pub attempted: usize,
+    /// Failed and not recorded: the next run asks again.
+    pub failed: usize,
+    pub by_status: BTreeMap<String, usize>,
+    pub over_budget: usize,
+}
+
+/// Fetch, extract and commit. Prints the pilot report.
+pub async fn run(cfg: &Config, log: &mut Log, args: FetchArgs) -> Result<FetchSummary> {
     let http = Arc::new(Http::new(cfg)?);
+    run_with(&http, cfg, log, args).await
+}
+
+/// As `run`, with a client shared across calls (the crawl keeps one, so each host's pacing
+/// and request count carry over from round to round).
+pub async fn run_with(http: &Arc<Http>, cfg: &Config, log: &mut Log, args: FetchArgs) -> Result<FetchSummary> {
     let mut skipped_done = 0;
     let mut skipped_excluded = 0;
     let mut todo = vec![];
@@ -362,6 +379,7 @@ pub async fn run(cfg: &Config, log: &mut Log, args: FetchArgs) -> Result<usize> 
     }
     let over_budget = todo.len().saturating_sub(args.max_repos);
     todo.truncate(args.max_repos);
+    let attempted = todo.len();
     eprintln!(
         "fetch: {} to fetch ({} already done, {} excluded, {} over the budget of {})",
         todo.len(),
@@ -413,7 +431,7 @@ pub async fn run(cfg: &Config, log: &mut Log, args: FetchArgs) -> Result<usize> 
     }
     let _ = std::fs::remove_dir_all(&tmp);
     report.print(http.requests.load(Ordering::Relaxed), cfg.likes.enabled);
-    Ok(report.failed)
+    Ok(FetchSummary { attempted, failed: report.failed, by_status: report.by_status.clone(), over_budget })
 }
 
 #[derive(Default)]

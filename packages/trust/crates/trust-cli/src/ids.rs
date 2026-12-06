@@ -85,6 +85,13 @@ pub fn parse_list(text: &str) -> Result<AccountList> {
         let arr = match &v {
             Value::Array(a) => a.clone(),
             Value::Object(o) => {
+                // A digest lists every member at the top level; taking them as seeds would be
+                // a silent mistake.
+                if o.get("format").and_then(Value::as_str).is_some_and(|f| f.starts_with("late-cluster-digest")) {
+                    bail!(
+                        "this is the scraper's digest.json, whose members are not the seeds; give membership.json, or write the seeds with `node packages/trust/bin/seeds.mjs`"
+                    );
+                }
                 let key = ["seeds", "accounts", "dids", "members"].into_iter().find(|k| o.get(*k).is_some_and(Value::is_array));
                 match key {
                     Some(k) => o[k].as_array().unwrap().clone(),
@@ -134,6 +141,7 @@ mod tests {
         let arr = parse_list(r#"["did:web:example.com", {"did": "did:plc:ddd"}]"#).unwrap();
         assert_eq!(arr.dids, vec!["did:web:example.com", "did:plc:ddd"]);
         assert_eq!(parse_list(r#"{ "accounts": [] }"#).unwrap(), AccountList::default());
+        assert!(parse_list(r#"{ "format": "late-cluster-digest/1", "members": [{ "did": "did:plc:zzz" }] }"#).is_err());
         let c = read_list("did:plc:a1,did:plc:b2").unwrap();
         assert_eq!(c.dids.len(), 2);
     }

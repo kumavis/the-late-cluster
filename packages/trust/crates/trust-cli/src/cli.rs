@@ -3,14 +3,16 @@
 
 use crate::config::{Config, default_path};
 use crate::extract::{self, Options as ExtractOptions};
-use crate::fetch::{self, FetchArgs};
+use crate::fetch::{self, FetchArgs, Http};
 use crate::ids::{AccountList, read_list};
 use crate::log::{Log, RepoRow};
+use crate::rank::{self, RankArgs, Window};
 use crate::solve::{self, FrontierArgs, Months, SolveArgs};
 use crate::time::{Month, days_from_civil, now, parse_datetime};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const USAGE: &str = "\
 trust: rank accounts by EigenTrust from the show's seed accounts (packages/trust/README.md)
@@ -19,11 +21,16 @@ trust: rank accounts by EigenTrust from the show's seed accounts (packages/trust
   trust extract  --car <file> --did <did> --out data/trust/<label> [--since <date>]
   trust solve    --dir data/trust/<label> --seeds <file> [--month 2026-03 | --all-months] [--per-seed] [--top <n>]
   trust frontier --dir data/trust/<label> --seeds <file> [--top 200] [--month 2026-03] [--out <file>]
+  trust crawl    --dir data/trust/<label> --seeds <file> [--max-repos 200] [--max-rounds 8] [--since <date>]
+                 [--top 200] [--month 2026-03] [--max-bytes <n>]
+  trust rank     --dir data/trust/<label> --seeds <file> (--month 2026-03 | --since <date> --until <date> | --all-months)
+                 [--top 1000] [--per-month 300] [--accounts 1000] [--followers <tsv>] [--label <name>]
 
   every command: [--exclude <file>]... [--config <trust.json>]
   lists (--dids, --seeds, --exclude): a text file of DIDs, a JSON list, the scraper's
   membership.json (its seeds) or optout.json, or a comma-separated list
-  --since: YYYY, YYYY-MM-DD or a date-time; default config fetch.lookbackDays before now
+  --since for fetch, extract and crawl: YYYY, YYYY-MM-DD, a date-time, or <n>d (n days before
+  now); default config fetch.lookbackDays before now
 ";
 
 /// Bad arguments: exit 2.
@@ -107,6 +114,10 @@ fn since(cfg: &Config, a: &Args) -> Result<i64> {
     match v {
         None => Ok(now() - cfg.fetch.lookback_days * 86_400),
         Some(y) if y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit()) => Ok(days_from_civil(y.parse().unwrap(), 1, 1) * 86_400),
+        Some(d) if d.len() > 1 && d.ends_with('d') && d[..d.len() - 1].bytes().all(|b| b.is_ascii_digit()) => {
+            let n: i64 = d[..d.len() - 1].parse().map_err(|_| usage(format!("--since: not a number of days: {d}")))?;
+            Ok(now() - n * 86_400)
+        }
         Some(d) => parse_datetime(d).ok_or_else(|| usage(format!("--since: not a date: {d}"))),
     }
 }
@@ -136,11 +147,133 @@ fn cmd_fetch(raw: &[String]) -> Result<i32> {
         excluded: ex.did_set(),
         excluded_handles: ex.handles.iter().cloned().collect(),
     };
-    let failed = runtime()?.block_on(fetch::run(&cfg, &mut log, args))?;
-    if failed > 0 {
-        eprintln!("fetch: {failed} repos failed and were not recorded; run again to retry them");
+    let summary = runtime()?.block_on(fetch::run(&cfg, &mut log, args))?;
+    if summary.failed > 0 {
+        eprintln!("fetch: {} repos failed and were not recorded; run again to retry them", summary.failed);
         return Ok(1);
     }
+    Ok(0)
+}
+
+/// Fetch the seeds, then solve, fetch the frontier and solve again, round after round, until
+/// the unfetched share is under `frontier.stopShare`, the repo budget is spent, the rounds run
+/// out or nothing is left to fetch.
+fn cmd_crawl(raw: &[String]) -> Result<i32> {
+    let a = Args::parse(raw, &["dir", "seeds", "since", "max-repos", "max-rounds", "max-bytes", "top", "month"])?;
+    let cfg = load_config(&a)?;
+    let seed_list = seeds(&a)?;
+    let ex = exclusions(&cfg, &a)?;
+    let month = a.one("month").map(|m| Month::parse(m).ok_or_else(|| usage(format!("--month: expected YYYY-MM, got {m}")))).transpose()?;
+    let budget: usize = a.num("max-repos")?.unwrap_or(cfg.crawl.max_repos);
+    let rounds: usize = a.num("max-rounds")?.unwrap_or(cfg.crawl.max_rounds);
+    let top: usize = a.num("top")?.unwrap_or(cfg.frontier.top);
+    let max_bytes: u64 = a.num("max-bytes")?.unwrap_or(cfg.fetch.max_repo_bytes);
+    let since = since(&cfg, &a)?;
+    if rounds == 0 {
+        return Err(usage("--max-rounds must be at least 1"));
+    }
+    let mut log = Log::open(&label_dir(&a, "dir")?)?;
+    let rt = runtime()?;
+    let http = Arc::new(Http::new(&cfg)?);
+    let stop = cfg.frontier.stop_share;
+    let mut spent = 0usize;
+    let mut failed = 0usize;
+    let mut next: Vec<String> = seed_list.dids.clone();
+    let mut why = format!("the {rounds} rounds ran out");
+    eprintln!(
+        "crawl: from {} seeds, a budget of {budget} repos over at most {rounds} rounds; stop under {:.1}% unfetched",
+        seed_list.dids.len(),
+        100.0 * stop
+    );
+    for round in 1..=rounds {
+        let left = budget.saturating_sub(spent);
+        let args = FetchArgs {
+            dids: next.clone(),
+            max_repos: left,
+            max_bytes,
+            since,
+            excluded: ex.did_set(),
+            excluded_handles: ex.handles.iter().cloned().collect(),
+        };
+        let summary = rt.block_on(fetch::run_with(&http, &cfg, &mut log, args))?;
+        spent += summary.attempted;
+        failed += summary.failed;
+        let fa = FrontierArgs { seeds: seed_list.clone(), exclude: ex.clone(), month, top };
+        let (frontier, share, m) = solve::frontier(&cfg, &log, &fa)?;
+        let statuses = summary.by_status.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+        let fetched = log.repos.values().filter(|r| r.fetched()).count();
+        println!(
+            "round {round}: fetched {} repos{}; {fetched} repos in the log; {m} unfetched share {:.1}%; frontier {}; budget left {}",
+            summary.attempted,
+            if statuses.is_empty() { String::new() } else { format!(" ({statuses})") },
+            100.0 * share,
+            frontier.len(),
+            budget.saturating_sub(spent)
+        );
+        if share < stop {
+            why = format!("the unfetched share is under {:.1}%", 100.0 * stop);
+            break;
+        }
+        if spent >= budget {
+            why = format!("the budget of {budget} repos is spent");
+            break;
+        }
+        if frontier.is_empty() {
+            why = "nothing left that can be fetched".into();
+            break;
+        }
+        next = frontier;
+    }
+    println!(
+        "crawl: stopped: {why}; {spent} repos attempted, {failed} failed and will be asked for again; {} requests",
+        http.requests.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    Ok(if failed > 0 { 1 } else { 0 })
+}
+
+fn cmd_rank(raw: &[String]) -> Result<i32> {
+    let a =
+        Args::parse(raw, &["dir", "seeds", "month", "since", "until", "all-months", "top", "per-month", "accounts", "followers", "label"])?;
+    let cfg = load_config(&a)?;
+    let log = Log::open_existing(&label_dir(&a, "dir")?)?;
+    let date = |k: &str| -> Result<Option<i64>> {
+        a.one(k).map(|v| parse_datetime(v).ok_or_else(|| usage(format!("--{k}: not a date: {v}")))).transpose()
+    };
+    let window = match (a.one("month"), date("since")?, date("until")?, a.flag("all-months")) {
+        (Some(m), None, None, false) => Window::Month(Month::parse(m).ok_or_else(|| usage(format!("--month: expected YYYY-MM, got {m}")))?),
+        (None, Some(since), Some(until), false) => {
+            if until <= since {
+                return Err(usage("--until must be after --since"));
+            }
+            Window::Range { since, until }
+        }
+        (None, None, None, true) => Window::AllMonths,
+        (None, Some(_), None, false) | (None, None, Some(_), false) => return Err(usage("--since and --until go together")),
+        _ => return Err(usage("give one window: --month, --since with --until, or --all-months")),
+    };
+    let followers = a.one("followers").map(|p| rank::read_followers(Path::new(p))).transpose()?;
+    let args = RankArgs {
+        seeds: seeds(&a)?,
+        exclude: exclusions(&cfg, &a)?,
+        window,
+        top: a.num("top")?.unwrap_or(cfg.rank.top),
+        per_month: a.num("per-month")?.unwrap_or(cfg.rank.per_month),
+        accounts: a.num("accounts")?.unwrap_or(cfg.rank.accounts),
+        followers,
+        label: a.one("label").map(String::from),
+    };
+    let started = std::time::Instant::now();
+    let o = rank::run(&cfg, &log, &args)?;
+    let list = |v: &[Month]| if v.is_empty() { "none".to_string() } else { v.iter().map(Month::to_string).collect::<Vec<_>>().join(" ") };
+    println!(
+        "rank: trust solved for {}, reused for {}; {} posts and {} threads written in {:.2}s -> {}",
+        list(&o.solved),
+        list(&o.reused),
+        o.posts,
+        o.threads,
+        started.elapsed().as_secs_f64(),
+        o.out.display()
+    );
     Ok(0)
 }
 
@@ -266,7 +399,8 @@ pub fn main(raw: &[String]) -> i32 {
         "extract" => cmd_extract(rest),
         "solve" => cmd_solve(rest),
         "frontier" => cmd_frontier(rest),
-        "rank" => Err(anyhow!("trust rank is not built yet (packages/trust/README.md, \"Next\")")),
+        "rank" => cmd_rank(rest),
+        "crawl" => cmd_crawl(rest),
         other => Err(usage(format!("unknown command {other}"))),
     };
     match r {

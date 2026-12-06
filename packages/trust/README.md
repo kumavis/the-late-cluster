@@ -2,13 +2,19 @@
 
 Ranks Bluesky accounts by how much the show's seed accounts trust them, month by month, over a
 year: a sparse EigenTrust (personalised PageRank) over a local-trust graph built from public
-repos. It is the first half of ranking a year of content "through the eyes of" the seeds; the
-second half, ranking posts, is not built yet (see "Next").
+repos. Then ranks posts and threads "through the eyes of" the seeds, for any window, by the
+trust of the accounts that replied to, quoted, reposted or liked them; and compares that, side
+by side, with what the scraper's digest found for the same window.
 
-- Rust, a cargo workspace of two crates. Not an npm workspace and not part of `npm test` or
-  `npm run verify`: its tests are `cargo test` (`docs/ARCHITECTURE.md`, "Decisions").
+- Rust, a cargo workspace of two crates. Not an npm workspace; the Rust is not part of
+  `npm test` or `npm run verify`: its tests are `cargo test` (`docs/ARCHITECTURE.md`,
+  "Decisions").
 - `eigentrust`: the solver. A library with no I/O whose only dependency is rayon.
-- `trust-cli`: the `trust` command. Fetches repos into an event log, then solves it.
+- `trust-cli`: the `trust` command. Fetches repos into an event log, solves it, crawls outward
+  from the seeds, and ranks posts.
+- Node, builtins only: `bin/compare.mjs` (`npm run trust:compare`), the side-by-side, and
+  `bin/seeds.mjs`, the seeds' DIDs from the scraper's output. Their tests
+  (`test/*.test.mjs`) run in the root `npm test` with nothing installed and never call cargo.
 - Read-only and unauthenticated: a GET for each DID document and each repo, nothing else.
 - Deterministic: the same log, seeds and config give bit-identical trust on any number of
   threads.
@@ -25,6 +31,10 @@ npm run trust -- extract --car repo.car --did did:plc:… --out data/trust/pilot
 npm run trust -- solve --dir data/trust/pilot --seeds seeds.txt --all-months --per-seed
 npm run trust -- frontier --dir data/trust/pilot --seeds seeds.txt --top 200 > next.txt
 npm run trust -- fetch --dids next.txt --out data/trust/pilot      # and around again
+npm run trust -- crawl --dir data/trust/pilot --seeds seeds.txt --max-repos 200 --max-rounds 8   # all of that, in one
+npm run trust -- rank --dir data/trust/pilot --seeds seeds.txt --since 2026-11-27 --until 2026-12-04
+npm run trust:compare -- --digest data/ranges/<label> --rank data/trust/pilot/rank/<label>
+node packages/trust/bin/seeds.mjs --from data/weeks/2026-W49 --out seeds.txt   # seeds from a scrape
 
 cd packages/trust && cargo test                                    # every test, no network
 cargo run --release -p eigentrust --example bench                  # the solver benchmark
@@ -53,12 +63,89 @@ npm run trust -- solve --dir data/trust/pilot --seeds data/weeks/2026-W49/member
 ```
 
 Given to `--dids`, `membership.json` also yields its `seeds` (not its `members`): the crawl
-starts at the seeds and widens through `frontier`.
+starts at the seeds and widens through `frontier`. A full scrape's `digest.json` is refused as a
+list: its top-level `members` is the whole cluster, not the seeds. `bin/seeds.mjs` reads either
+file (or the folder holding them, `membership.json` first) and writes the seeds' DIDs one per
+line, the opt-out list applied again; see "Running a window both ways".
 
 **The adaptive crawl.** Fetch the seeds, solve, fetch the frontier, solve again, until the
-unfetched share is under 5% (`frontier.stopShare`). An account whose repo was never fetched has
-no outgoing edges, so its trust returns to the seeds: the unfetched share is how much of the
-answer rests on accounts the crawl has not read.
+unfetched share is under 5% (`frontier.stopShare`); `trust crawl` does exactly that. An account
+whose repo was never fetched has no outgoing edges, so its trust returns to the seeds: the
+unfetched share is how much of the answer rests on accounts the crawl has not read.
+
+## Running a window both ways
+
+The owner's question for episode four: what does the current approach (the scraper) find for a
+window, and what does the EigenTrust approach find for the same window? On a machine that can
+reach Bluesky, from the repo root:
+
+```sh
+# 1. The scraper's digest for the window. With no window given it runs from the previous aired
+#    episode's date (the ledger, docs/ledger/) to now, and writes data/ranges/<label>/; the
+#    first lines it prints are the window and the folder. For episode four, that is the window.
+npm run scrape
+W=data/ranges/<label>                       # the folder it printed
+#    The seeds it used, one DID per line (the opt-out list applied again):
+node packages/trust/bin/seeds.mjs --from $W --out data/trust/ep4/seeds.txt
+#    (To start the crawl before the full scrape finishes: npm run scrape -- --membership-only
+#    --out $W writes $W/membership.json, whose `seeds` the same helper reads; `trust` also takes
+#    membership.json as --seeds directly. Never digest.json: its top-level `members` is the
+#    whole cluster, and `trust` refuses it.)
+
+# 2 and 3. Fetch the seeds, then solve, fetch the frontier, and again, until under 5% of the
+#    trust sits on unfetched accounts or the budget runs out. --since bounds what is kept:
+#    the window plus the 90-day trust window (time.windowDays) before it; five weeks needs
+#    about 125 days (35 + 90). A bigger budget is a longer, politer crawl, not a faster one.
+npm run trust -- crawl --dir data/trust/ep4 --seeds data/trust/ep4/seeds.txt --since 125d \
+  --max-repos 500 --max-rounds 10
+
+# 4. Rank the digest's exact window: its window.start and window.end, from $W/digest.json.
+npm run trust -- rank --dir data/trust/ep4 --seeds data/trust/ep4/seeds.txt \
+  --since <window.start> --until <window.end>
+#    -> data/trust/ep4/rank/<label>/, the label in the scraper's form
+
+# 5. Side by side: compare.json and compare.md in data/compare/<digest label>__<rank label>/.
+npm run trust:compare -- --digest $W --rank data/trust/ep4/rank/<label>
+```
+
+Where the seeds are, exactly: `membership.json` `seeds[].did` (with `handle` and `reason`);
+`digest.json` `stats.cluster.seedList[].did`, and the members marked `seed: true`. In the default
+`show-follows` mode they are the bootstrap list plus whoever the show's account follows, read
+fresh each run, minus opt-outs and self-labelled bots, so step 1's seeds are the ones that
+window was scraped with.
+
+**`trust:compare`** (`bin/compare.mjs`, Node builtins only)
+`--digest <scrape folder or digest.json> --rank <rank folder> [--top 30] [--out <dir>]
+[--optout <file>] [--allow-window-mismatch]`. It refuses (exit 1) when the two windows' starts or
+ends differ by more than a day, naming the `--since`/`--until` to rank with, unless
+`--allow-window-mismatch`. It writes:
+
+1. **Accounts**: the scraper's members (ranked by the membership score when `membership.json`
+   sits in the scrape folder, else in the digest's own order: seeds first, then the cluster's
+   score, which `digest.json` does not carry) against trust's top N: the overlap and its share,
+   Spearman's rho on the overlap (and over every member trust lists), the strongest trust
+   accounts that are not members, the members with the least trust, seeds marked `scraper`,
+   `trust` or both.
+2. **Stories**: for the digest's top N stories, the trust rank of the best thread and post that
+   share an address with it (any post or context address in the story, a reply's root, the
+   thread anchor, a trust post's thread root, and every post `skeletons/by-post.json` assigns to
+   the story: digest.json carries at most 40 posts a story), or "not found by trust"; for trust's top N
+   threads, the story holding them, or "not in the digest". Overlap at 10 and 30, both ways.
+3. **What each alone found**: the top items unique to each side, as addresses and counts.
+4. **Concentration**: the share of each side's top N from its ten most frequent authors (a
+   story by its lead post's author, a thread by its root's), and the share by authors the show
+   has featured before, where the digest's `authors` marks it.
+5. How to read it, and both runs' metadata.
+
+Consent in the comparison: it never reads or prints post text (not even the digest's headlines).
+The scraper's own `Consent` class and `config/optout.json` are applied to every account,
+matched by DID and by every handle either side has seen; posts the digest marks `redacted`,
+about the show (`aboutShow`) or consent-marked (`consent`), and stories it leaves out
+(`outOfBounds`) or moves to the reviewers (`aboutShow`), are removed from both sides before the
+top N is taken, and only counted. Handles are printed for accounts the digest lists (its
+`authors` and `members`); any other account appears as its DID. The output goes under `/data/`
+(gitignored) by default and says in its first lines that it is private and never committed; an
+`--out` inside the repository but outside `data/` gets a warning.
 
 ## Commands
 
@@ -76,8 +163,9 @@ request count.
 - `--max-bytes` (config `fetch.maxRepoBytes`, 256 MiB) is the per-repo ceiling. A repo over it
   is abandoned mid-download (or before, when the server sends a length) and recorded as
   `too-big`.
-- `--since` (a year `2025`, a date or a date-time; default `fetch.lookbackDays`, 455, before
-  now) drops older events and posts. Follows are kept whatever their age.
+- `--since` (a year `2025`, a date, a date-time, or `<n>d` for n days before now; default
+  `fetch.lookbackDays`, 455, before now) drops older events and posts. Follows are kept whatever
+  their age. `extract` and `crawl` take the same `--since`.
 - A repo is resumable: rows in `repos.tsv` with status `ok`, `too-big`, `not-found` or
   `excluded-label` are settled and never asked for again. A network error, a 5xx after the
   retries, or a 401/403 writes nothing, so the next run tries again. Only 404, 410 and a 400
@@ -107,6 +195,85 @@ residual, the unfetched share and the time.
 Solves the latest month (or `--month`) and prints the highest-trust accounts whose repos are not
 in the log and can still be fetched, one DID per line (to stdout, or `--out`), ready for the
 next `fetch --dids`. The unfetched share goes to stderr with the stopping rule.
+
+### `trust crawl --dir <dir> --seeds <list> [--max-repos 200] [--max-rounds 8] [--since <date>] [--top 200] [--month …] [--max-bytes <n>]`
+
+The adaptive crawl as one command, built from `fetch` and `frontier`. Round 1 fetches the
+seeds; every round then solves the latest month (or `--month`) and fetches the next `--top`
+(`frontier.top`) frontier accounts. It stops at the first of: the unfetched share under
+`frontier.stopShare`; the budget spent (`--max-repos`, config `crawl.maxRepos`, 200: repos
+attempted over the whole crawl, already-settled repos not counted); `--max-rounds` (config
+`crawl.maxRounds`, 8); nothing left that can be fetched. One HTTP client serves every round, so
+the politeness is `fetch`'s throughout (per-host pacing, retries, the ceiling). Each round
+prints `fetch`'s report and then one line:
+
+```
+round 2: fetched 2 repos (ok=2); 3 repos in the log; 2026-11 unfetched share 31.2%; frontier 1; budget left 7
+crawl: stopped: the unfetched share is under 5.0%; 4 repos attempted, 0 failed and will be asked for again; 9 requests
+```
+
+Exit 1 when any repo failed (it is not recorded, so a second `crawl` asks again); resuming a
+crawl on the same `--dir` skips everything settled.
+
+### `trust rank --dir <dir> --seeds <list> (--month 2026-03 | --since <date> --until <date> | --all-months) [--top 1000] [--per-month 300] [--accounts 1000] [--followers <tsv>] [--label <name>]`
+
+Ranks the posts acted on inside the window, and their threads, by the trust of who acted.
+
+```
+score(post) = Σ over distinct accounts u that replied to, quoted, reposted or liked the post
+              in the window:  max over u's actions on it of  trust_M(u) × weight(kind)
+```
+
+- `M` is the month of the action, and `trust_M` that month's solved vector: an action on
+  31 March uses March's trust, one on 1 April April's. The weights are `weights.reply`,
+  `quote`, `repost`, `like` (3, 3, 2, 1). No decay inside the window.
+- Each account counts once per post, at its strongest action; one that liked and reposted counts
+  at the repost. The post's own author (the DID in its at-uri) never counts. Mentions and
+  follows have no post and do not count. Likes count: `likes.enabled` is on by the owner's
+  ruling of 6 December 2026. With the switch false they count for nothing, here and in the
+  trust behind it, and `rank.json` says `"likes": false`.
+- **Threads.** A post's thread root is known when the log holds the post (a fetched account's
+  own reply names its root) or a reply to it (a fetched account replied to it, so it sits in
+  that reply's thread). Otherwise the post is its own thread. A thread's score is the same sum
+  over its posts, each account counted once per thread at its strongest action anywhere in it.
+- **Exclusions** (the opt-out list, `--exclude`, `excluded-label` repos, handles matched as in
+  `solve`) remove an account as an actor and as an author: an excluded author's posts are never
+  scored or listed, not even as an address, and nor is a post in a thread whose root an
+  excluded account wrote (the scraper leaves such a story out whole).
+- **Trust vectors** are reused or solved: each `solve` and `rank` writes `trust/<month>.key`
+  beside `trust/<month>.bin`, a fingerprint (FNV-1a 64) of the config file's bytes, the lengths
+  of `accounts.tsv`, `subjects.tsv` and `repos.tsv` (append-only: they grow with every repo
+  committed, so any change to the log changes them), the seeds and the excluded accounts. A
+  `.bin` with no `.key`, a different key or the wrong length is stale, and `rank` solves that
+  month again (warm-started from the month before) and writes `.bin`, `.tsv` and `.key`. So
+  fetching one more repo, changing a weight, the likes switch, the seeds or the exclusions
+  re-solves; re-running the same rank reuses.
+- `--all-months`: every month from the first with an interaction to the last, each ranked as its
+  own window; the best `--per-month` (`rank.perMonth`, 300) posts and threads of each month are
+  kept, so a post can appear once per month it was acted on. `--top` (`rank.top`, 1000) caps a
+  single window's posts and threads.
+- **Size.** Follower counts are not in the log (they come from the AppView), so nothing
+  size-adjusted is computed offline. Given `--followers` (a TSV of `did<TAB>followers`, header
+  allowed), `posts.tsv` gains `followers`, `adjusted = score / ln(10 + author followers)` and
+  `adjusted_rank` (by `adjusted`, among posts whose author has a count; others show `-`). Trust
+  and `score` are unchanged.
+- Deterministic: every sum is taken in a fixed order (by post, then account id), ties are broken
+  by address, and `rank.json` holds no clock time, so the same log, seeds, exclusions and config
+  give byte-identical files (tested, including after the vectors are deleted and solved again).
+
+It warns when the log's first action is later than the start of the first month's trust window
+(`time.windowDays` before the window): fetch with an earlier `--since`.
+
+Output in `<dir>/rank/<label>/` (the label defaults to the month, `all-months`, or the window's
+ends in the scraper's form, `2026-11-27T0000Z_2026-12-04T0000Z`):
+
+| file | what |
+|---|---|
+| `posts.tsv` | `rank score uri author month actors replies quotes reposts likes thread_root text_known` (+ `followers adjusted adjusted_rank`); `month` is the month of the post's first counted action (with `--all-months`, the month it was ranked in); the kind columns count distinct accounts, so one account can be in two; `thread_root` is `-` when unknown; `text_known` is 1 when the log holds the post itself (by a fetched account). No post text. |
+| `threads.tsv` | `rank score root author month posts actors root_known`; `root` is the lone post's address when `root_known` is 0 |
+| `accounts.tsv` | `rank did handle trust fetched seed`: the mean of the window's monthly vectors, top `--accounts` (`rank.accounts`, 1000) |
+| `hydrate.txt` | the addresses in `posts.tsv` with `text_known` 0, in rank order: the posts a later AppView `getPosts` step must hydrate (not built here) |
+| `rank.json` | `format: late-cluster-trust-rank/1`: the window (`start`, `end`, `months`), likes on or off, the action weights, `configHash`, `trustKey`, the seeds, accounts and fetched repos, the unfetched share per month and its mean, the limits, counts (actions in the window, counted, self-actions, excluded actors, authors and threads, likes ignored, posts and threads scored and written, hydrate) and warnings |
 
 ## The maths
 
@@ -176,6 +343,8 @@ keys. A log fetched with the switch off has no likes in it, so turning it on mea
 | `trust/<yyyy-mm>.bin` | the trust vector: `f64` little-endian, indexed by account id (unseen seeds after the log's accounts) |
 | `trust/<yyyy-mm>.tsv` | the top N: `rank did handle trust fetched seed` |
 | `trust/<yyyy-mm>.per-seed.tsv` | the top N with each seed's share of their trust |
+| `trust/<yyyy-mm>.key` | the freshness key of the `.bin` beside it (see `trust rank`) |
+| `rank/<label>/` | `trust rank`'s output (see above) |
 
 **Events.** From each fetched account's own records: a reply (to the parent's author, subject the
 parent post), a quote (`app.bsky.embed.record` or `recordWithMedia`, to the quoted author,
@@ -211,7 +380,9 @@ The scraper's rules apply (`packages/scraper/README.md`, "Consent and safety"):
 - Nothing here decides who appears on the show. Trust only orders where to look; every consent,
   topic and tone rule still applies downstream.
 - The log is private working data under `/data/`. Follow, like and interaction relationships are
-  never committed, printed in a report or quoted.
+  never committed, printed in a report or quoted. So are `rank`'s outputs and the comparison:
+  rankings of who attends to whom. `rank` writes no post text (`text_known` only says whether
+  the log holds it), and an excluded account's posts never appear, not even as an address.
 
 ## Politeness
 
@@ -237,6 +408,8 @@ are honoured, and certificates come from the system store plus `SSL_CERT_FILE` /
 | `likes.enabled` | true | see "The likes switch" |
 | `solve.restart`, `tolerance`, `maxIterations`, `top` | 0.15, 1e-9, 200, 1000 | the solver, and rows written per month |
 | `frontier.top`, `stopShare` | 200, 0.05 | how many to list, and when the crawl can stop |
+| `rank.top`, `perMonth`, `accounts` | 1000, 300, 1000 | posts and threads for one window, per month with `--all-months`, rows in the window's `accounts.tsv` |
+| `crawl.maxRepos`, `maxRounds` | 200, 8 | `trust crawl`'s budget of repos over the whole crawl, and its rounds |
 | `fetch.*` | see the file | politeness, budget, ceiling, memory limit before spilling to disk, lookback |
 | `optOut.path` | the scraper's `optout.json` | relative to the config's folder |
 
@@ -266,7 +439,10 @@ AppView were unreachable from the container this was built in. The fetch path is
 a local stand-in server (DID documents, getRepo, a 429 with `retry-after`, a missing repo, a
 streamed repo over the ceiling, the budget, resume, the User-Agent), and TLS through the
 container's proxy with its CA bundle was checked against another HTTPS host. Real repo sizes,
-PDS rate limits and the time a pilot takes are what the first pilot run is for.
+PDS rate limits and the time a pilot takes are what the first pilot run is for. `crawl`,
+`rank` and `trust:compare` have likewise run only on fixtures (6 December 2026): how many rounds
+and repos a crawl needs to get under 5%, how long a window's rank takes, and what the comparison
+shows are unknown until a real window is run both ways.
 
 ## Tests
 
@@ -284,7 +460,26 @@ PDS rate limits and the time a pilot takes are what the first pilot run is for.
   TID date fallback; a CAR over the memory limit spilling to disk; month partitioning and the
   20-byte record round trip; resume state and a crash rolled back mid-commit; exclusions
   removing rows and columns; the month weights against the formula; extract, solve and frontier
-  end to end through the binary; fetch against the stand-in server; bad arguments.
+  end to end through the binary; fetch against the stand-in server; bad arguments; `--since`
+  as `<n>d`; a digest.json refused as a list.
+- `trust rank` (`tests/rank.rs`): scores worked out by hand from the formula and the solved
+  vectors on a six-account world: one account once at its strongest action, the author's own
+  like ignored, an excluded account as actor (its like drops out, and comes back without the
+  exclusion) and as author (its posts, and a post in its thread, appear nowhere in any output),
+  each action weighted by its own month's vector, a `--month` window, thread aggregation and
+  roots learned from replies, `hydrate.txt`, `accounts.tsv`, byte-identical output on a re-run
+  and after the vectors are deleted, stale vectors re-solved after a new repo and a new seed
+  list, likes off, `--followers`, `--all-months` with `--per-month`, bad windows.
+- `trust crawl` (`tests/fetch.rs`, the same stand-in server): three rounds widening from the
+  seed to the frontier and stopping under the share, the budget stopping it, and a resumed crawl
+  asking for nothing.
+
+`test/compare.test.mjs` (Node, in the root `npm test`): fixtures in the digest's and `rank`'s
+shapes; the accounts overlap, Spearman, outsiders and least-trusted members; membership.json
+scores; story matching both ways (with `by-post.json`) and overlap at 10; what each alone found;
+concentration and the featured share; no post text, no opted-out account (matched by handle), no marked post, no
+withheld story, no handle the digest does not list; the window check and its override; the
+command's files and exit codes; `seeds.mjs` from membership.json, digest.json and a folder.
 
 ## Limits
 
@@ -299,8 +494,19 @@ PDS rate limits and the time a pilot takes are what the first pilot run is for.
 - `subjects.tsv` and `accounts.tsv` are loaded whole on every open.
 - Handles on an exclusion list match only accounts whose DID documents were read by `fetch`.
 - `did:web` with a path is not supported.
+- `rank` sees only actions by fetched accounts: a post is scored by the part of its audience
+  the crawl has read, so a post whose audience is mostly unfetched scores low however popular it
+  is. The unfetched share in `rank.json` says how much that matters.
+- A thread root is known only through the log's own posts; a reply between two unfetched
+  accounts leaves its post as its own thread.
+- `--all-months` and long windows hold every counted action of a month in memory at once.
+- The comparison matches stories and threads by address only. A story the digest grouped by a
+  link, a domain or a phrase matches trust only through the posts it holds. digest.json keeps its
+  top 60 stories (`storiesInJson`), so "not in the digest" includes "ranked below 60".
 
 ## Next
 
-- `trust rank` (not built): rank a year of posts by the trust of who replied to, quoted and
-  reposted them (the `subject` of each event), then hydrate the counts from the AppView.
+- Hydrate `hydrate.txt` from the AppView (`app.bsky.feed.getPosts`, read-only, in Node with the
+  scraper's client) so the trust side can be read as well as counted, with the scraper's
+  consent filtering on every post it fetches. Follower counts for `--followers` can come from
+  the same pass (`getProfiles`).

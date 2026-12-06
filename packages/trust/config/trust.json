@@ -45,6 +45,17 @@
     "memLimitMb": 256,
     "lookbackDays": 455
   },
+  "rank": {
+    "$comment": "trust rank: a post's score is the sum, over the distinct accounts that replied to, quoted, reposted or liked it in the window, of that account's trust in the month of the action times the action's weight (weights.reply, quote, repost, like; no decay inside the window), each account counted once per post at its strongest action and never the post's own author. top: posts and threads written for one window. perMonth: posts and threads kept per month with --all-months. accounts: rows in the window's accounts.tsv. Follower counts are not in the log (they come from the AppView), so a size-adjusted ranking needs --followers.",
+    "top": 1000,
+    "perMonth": 300,
+    "accounts": 1000
+  },
+  "crawl": {
+    "$comment": "trust crawl: fetch the seeds, solve, fetch the frontier, and repeat until the unfetched share is under frontier.stopShare. maxRepos: the budget of repos attempted over the whole crawl (each round's fetch keeps fetch's politeness). maxRounds: fetch-and-solve rounds at most.",
+    "maxRepos": 200,
+    "maxRounds": 8
+  },
   "optOut": {
     "$comment": "The scraper's opt-out list, always applied: an account on it is never fetched or extracted, and is removed as a row and a column before anything is solved. DIDs match directly; a handle matches an account whose DID document named it when it was fetched.",
     "path": "../../scraper/config/optout.json"

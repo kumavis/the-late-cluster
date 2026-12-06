@@ -209,3 +209,58 @@ fn fetch_resolves_downloads_extracts_and_resumes() {
     assert!(stderr.contains("0 to fetch (5 already done"), "{stderr}");
     assert_eq!(seen.lock().unwrap().requests.len(), before);
 }
+
+#[test]
+fn crawl_widens_round_by_round_until_the_unfetched_share_is_small() {
+    // A (the seed) follows B and C; B follows D; C and D follow A back. Round 1 fetches A,
+    // round 2 its frontier (B, C), round 3 D; then nothing unfetched is left.
+    const D: &str = "did:plc:dddddddddddddddddddddddd";
+    let world = || {
+        let mut a = Repo::new(A);
+        a.add("app.bsky.graph.follow", "f1", follow(B, "2026-01-01T00:00:00Z"));
+        a.add("app.bsky.graph.follow", "f2", follow(C, "2026-01-01T00:00:00Z"));
+        let mut b = Repo::new(B);
+        b.add("app.bsky.graph.follow", "f1", follow(D, "2026-01-02T00:00:00Z"));
+        let mut c = Repo::new(C);
+        c.add("app.bsky.graph.follow", "f1", follow(A, "2026-01-02T00:00:00Z"));
+        let mut d = Repo::new(D);
+        d.add("app.bsky.graph.follow", "f1", follow(A, "2026-01-03T00:00:00Z"));
+        [a, b, c, d].iter().map(|r| (r.did.clone(), r.car())).collect::<BTreeMap<String, Vec<u8>>>()
+    };
+    let dir = tempdir("crawl");
+    let (base, seen) = serve(world());
+    let cfg = config(&dir, &base);
+    let crawl = |out: &str, extra: &[&str]| {
+        let mut a = vec!["crawl", "--dir", out, "--seeds", A, "--config", cfg.to_str().unwrap(), "--since", "2025"];
+        a.extend_from_slice(extra);
+        run(&a)
+    };
+    let out = dir.join("log");
+    let (code, stdout, stderr) = crawl(out.to_str().unwrap(), &["--max-rounds", "5", "--max-repos", "10"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let rounds: Vec<&str> = stdout.lines().filter(|l| l.starts_with("round ")).collect();
+    assert_eq!(rounds.len(), 3, "{stdout}");
+    assert!(rounds[0].starts_with("round 1: fetched 1 repos (ok=1)"), "{}", rounds[0]);
+    assert!(rounds[1].starts_with("round 2: fetched 2 repos (ok=2)") && rounds[1].contains("frontier 1"), "{}", rounds[1]);
+    assert!(rounds[2].contains("unfetched share 0.0%") && rounds[2].contains("budget left 6"), "{}", rounds[2]);
+    assert!(stdout.contains("crawl: stopped: the unfetched share is under 5.0%; 4 repos attempted, 0 failed"), "{stdout}");
+    let repos = std::fs::read_to_string(out.join("repos.tsv")).unwrap();
+    for d in [A, B, C, D] {
+        assert!(repos.lines().any(|l| l.starts_with(d) && l.contains("\tok\t")), "{d}:\n{repos}");
+    }
+    assert!(seen.lock().unwrap().agents.iter().all(|a| a == "weekly-digest-scraper/0.1"));
+
+    // A budget of 2 stops after the second round, with the rest of the frontier unfetched.
+    let out2 = dir.join("log2");
+    let (code, stdout, stderr) = crawl(out2.to_str().unwrap(), &["--max-repos", "2"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stdout.contains("crawl: stopped: the budget of 2 repos is spent; 2 repos attempted"), "{stdout}");
+    assert!(stderr.contains("1 to fetch (0 already done, 0 excluded, 1 over the budget of 1)"), "{stderr}");
+
+    // Resuming on the full log asks for nothing new and stops at once.
+    let before = seen.lock().unwrap().requests.len();
+    let (code, stdout, _) = crawl(out.to_str().unwrap(), &[]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("round 1: fetched 0 repos;") && stdout.contains("under 5.0%"), "{stdout}");
+    assert_eq!(seen.lock().unwrap().requests.len(), before);
+}

@@ -7,5 +7,6 @@ pub mod extract;
 pub mod fetch;
 pub mod ids;
 pub mod log;
+pub mod rank;
 pub mod solve;
 pub mod time;

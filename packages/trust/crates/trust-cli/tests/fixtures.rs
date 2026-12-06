@@ -460,8 +460,12 @@ fn the_command_line_refuses_bad_arguments() {
     assert_eq!(trust(&["solve", "--bogus", "x"]).0, 2);
     assert_eq!(trust(&["solve", "--dir", "/nonexistent", "--seeds", "did:plc:a", "--month", "2026-13"]).0, 1);
     assert_eq!(trust(&["frobnicate"]).0, 2);
-    let (code, _, stderr) = trust(&["rank"]);
-    assert_eq!(code, 1);
-    assert!(stderr.contains("not built yet"));
+    assert_eq!(trust(&["rank"]).0, 2, "rank needs a window");
+    // --since takes <n>d: a car that does not exist fails (1) only after --since parsed
+    let tmp = tempdir("since-days");
+    let o = tmp.to_str().unwrap();
+    assert_eq!(trust(&["extract", "--car", "/nonexistent.car", "--did", A, "--out", o, "--since", "125d"]).0, 1);
+    assert_eq!(trust(&["extract", "--car", "/nonexistent.car", "--did", A, "--out", o, "--since", "12x5d"]).0, 2);
+    assert_eq!(trust(&["crawl", "--dir", "/nonexistent", "--seeds", "did:plc:a", "--max-rounds", "0"]).0, 2);
     assert_eq!(trust(&["--help"]).0, 0);
 }
