@@ -73,10 +73,17 @@ list: its top-level `members` is the whole cluster, not the seeds. `bin/seeds.mj
 file (or the folder holding them, `membership.json` first) and writes the seeds' DIDs one per
 line, the opt-out list applied again; see "Running a window both ways".
 
-**The adaptive crawl.** Fetch the seeds, solve, fetch the frontier, solve again, until the
-unfetched share is under 5% (`frontier.stopShare`); `trust crawl` does exactly that. An account
-whose repo was never fetched has no outgoing edges, so its trust returns to the seeds: the
-unfetched share is how much of the answer rests on accounts the crawl has not read.
+**The adaptive crawl.** Fetch the seeds, solve, fetch the frontier, solve again, until the top
+of the ranking stops moving (`crawl.stable*`: the top 200 of the month, round against round,
+95% the same accounts in nearly the same order, two rounds running); `trust crawl` does exactly
+that. An account whose repo was never fetched has no outgoing edges, so its trust returns to the
+seeds: the unfetched share is how much of the answer rests on accounts the crawl has not read.
+It is printed every round, but it is not the stopping rule: on a real crawl it fell about one
+point per hundred repos (44.5% at 20 repos, 34.8% at 548; see "Measured") while the top of the
+ranking barely changed. The fall was slowing, not speeding up (3.5 points per hundred repos
+early on, one by the end), so 5% is out of reach of any budget the show would spend, and it
+would buy nothing at the top. `frontier.stopShare` remains as an optional extra stop, off (0) by
+default.
 
 ## Running a window both ways
 
@@ -99,8 +106,9 @@ node packages/trust/bin/seeds.mjs --from $W --out data/trust/ep4/seeds.txt
 #    takes membership.json as --seeds directly. Never digest.json: its top-level `members` is
 #    the whole cluster, and `trust` refuses it.)
 
-# 2 and 3. Fetch the seeds, then solve, fetch the frontier, and again, until under 5% of the
-#    trust sits on unfetched accounts or the budget runs out. --since bounds what is kept:
+# 2 and 3. Fetch the seeds, then solve, fetch the frontier, and again, until the top 200
+#    holds still for two rounds or the budget runs out (500 repos: about 11 GB downloaded and
+#    229 MB kept, on the first real run). --since bounds what is kept:
 #    the window plus the 90-day trust window (time.windowDays) before it; five weeks needs
 #    about 125 days (35 + 90). A bigger budget is a longer, politer crawl, not a faster one.
 npm run trust -- crawl --dir data/trust/ep4 --seeds data/trust/ep4/seeds.txt --since 125d \
@@ -184,10 +192,26 @@ request count.
   `fetch.lookbackDays`, 455, before now) drops older events and posts. Follows are kept whatever
   their age. `extract` and `crawl` take the same `--since`.
 - A repo is resumable: rows in `repos.tsv` with status `ok`, `too-big`, `not-found` or
-  `excluded-label` are settled and never asked for again. A network error, a 5xx after the
-  retries, or a 401/403 writes nothing, so the next run tries again. Only 404, 410 and a 400
-  with an XRPC `Repo…` error (`RepoNotFound`, `RepoTakendown`, `RepoDeactivated`,
+  `excluded-label` are settled and never asked for again. A 5xx or 429 after the retries, a
+  failure mid-download, or a 401/403 writes nothing, so the next run tries again. Only 404, 410
+  and a 400 with an XRPC `Repo…` error (`RepoNotFound`, `RepoTakendown`, `RepoDeactivated`,
   `RepoSuspended`) settle as `not-found`.
+- **Dead hosts fail fast.** A connection-level failure (DNS, refused, reset, TLS, the connect
+  timeout `fetch.connectTimeoutMs`, 10 s, or connected but no answer at all within
+  `fetch.timeoutMs`) is retried only `fetch.connectRetries` times (1), not the `maxRetries` (5)
+  that 429 and 5xx get. Then the host is down for the rest of the run (every round of a
+  `crawl`): every other repo on it is skipped without a request. Each such repo is recorded in
+  `repos.tsv` as `unreachable` (not settled), with the time and why in `flags` (`dns`,
+  `refused`, `reset`, `tls`, `connect-timeout`, `no-answer`, `connect`, or `host-down` for one
+  skipped), and is not asked for again, by `fetch` or offered by `frontier`, until
+  `fetch.retryUnreachableAfterHours` (24) have passed. The PLC directory is never marked down:
+  its failure is the network's, not an account's. The first real crawl had four self-hosted
+  PDSes fail every round at about 750 s each (a DNS failure, timeouts after five retries, a
+  reset); now one costs at most a connect and a retry, once per run.
+- The report counts `unreachable` repos and hosts but never names a host in its summary line (a
+  self-hosted PDS's name can identify a person): the hosts, with how many repos, why, when last
+  tried and when they will be tried again, are in `<out>/unreachable.tsv`, rewritten from
+  `repos.tsv` after every fetch. Unreachable is not a failure: it does not set exit 1.
 - An account whose handle (from its DID document) is on an exclusion list is dropped before its
   repo is requested and leaves no row.
 
@@ -211,26 +235,48 @@ residual, the unfetched share and the time.
 
 Solves the latest month (or `--month`) and prints the highest-trust accounts whose repos are not
 in the log and can still be fetched, one DID per line (to stdout, or `--out`), ready for the
-next `fetch --dids`. The unfetched share goes to stderr with the stopping rule.
+next `fetch --dids`. An account recorded `unreachable` less than
+`fetch.retryUnreachableAfterHours` ago is not listed. To stderr: the unfetched share (and
+`frontier.stopShare` when it is set) and, when a crawl has left `crawl-top.tsv`, the top
+`crawl.stableTop`'s overlap and Spearman against that last crawl round, and whether that counts
+as stable. It never changes `crawl-top.tsv`.
 
 ### `trust crawl --dir <dir> --seeds <list> [--max-repos 200] [--max-rounds 8] [--since <date>] [--top 200] [--month …] [--max-bytes <n>]`
 
 The adaptive crawl as one command, built from `fetch` and `frontier`. Round 1 fetches the
 seeds; every round then solves the latest month (or `--month`) and fetches the next `--top`
-(`frontier.top`) frontier accounts. It stops at the first of: the unfetched share under
-`frontier.stopShare`; the budget spent (`--max-repos`, config `crawl.maxRepos`, 200: repos
-attempted over the whole crawl, already-settled repos not counted); `--max-rounds` (config
-`crawl.maxRounds`, 8); nothing left that can be fetched. One HTTP client serves every round, so
-the politeness is `fetch`'s throughout (per-host pacing, retries, the ceiling). Each round
-prints `fetch`'s report and then one line:
+(`frontier.top`) frontier accounts.
+
+**The stopping rule is ranking stability.** After each round's solve, the month's top
+`crawl.stableTop` (200) accounts, fetched or not, are compared with the previous round's: the
+overlap (accounts in both, over N) and Spearman's rho between the two orders of the accounts in
+both. A round is stable when the overlap is at least `crawl.stableOverlap` (0.95) and rho at
+least `crawl.stableSpearman` (0.98); the crawl stops after `crawl.stableRounds` (2) stable
+rounds running. An unstable round resets the count; a round that fetched no new repo (the
+matrix is unchanged) is shown but neither counts nor resets. The list is kept in
+`<dir>/crawl-top.tsv` with the month, the round and the count, so a resumed crawl compares its
+first new round with the last crawl's last round and carries the count on; when the latest month
+has changed since, the count starts again.
+
+It also stops at the first of: the unfetched share under `frontier.stopShare` when that is set
+(0, off, by default); the budget spent (`--max-repos`, config `crawl.maxRepos`, 200: repos
+attempted over the whole crawl, already-settled repos not counted, a repo skipped on a dead host
+counted); `--max-rounds` (config `crawl.maxRounds`, 8); nothing left that can be fetched. One HTTP
+client serves every round, so the politeness is `fetch`'s throughout (per-host pacing, retries,
+the ceiling) and a host found dead in one round is skipped in every later one; a repo found
+unreachable is never offered again in the same crawl, whatever `retryUnreachableAfterHours` says.
+Each round prints `fetch`'s report and then one line: repos fetched by status (and hosts newly
+down), megabytes and seconds, the unfetched share, and the top-N overlap and Spearman against
+the previous round; the last line says which rule stopped it:
 
 ```
-round 2: fetched 2 repos (ok=2); 3 repos in the log; 2026-11 unfetched share 31.2%; frontier 1; budget left 7
-crawl: stopped: the unfetched share is under 5.0%; 4 repos attempted, 0 failed and will be asked for again; 9 requests
+round 4: fetched 200 repos (ok=196 not-found=1 unreachable=3; 1 host down), 4312.0 MB in 1903 s; 548 repos in the log; 2026-11 unfetched share 34.8%; top 200: overlap 96.5%, Spearman 0.991 vs round 3; stable 1 of 2; frontier 200; budget left 300
+crawl: stopped: the ranking is stable: the top 200 held for 2 rounds running (overlap at least 95%, Spearman at least 0.98); 700 repos attempted, 0 failed and will be asked for again, 3 unreachable on 1 host (asked for again after 24 hours; hosts in unreachable.tsv); 1534 requests
 ```
 
-Exit 1 when any repo failed (it is not recorded, so a second `crawl` asks again); resuming a
-crawl on the same `--dir` skips everything settled.
+(A made-up example of the format, not a measurement.) Exit 1 when any repo failed
+(it is not recorded, so a second `crawl` asks again); `unreachable` is recorded and is not a
+failure. Resuming a crawl on the same `--dir` skips everything settled.
 
 ### `trust rank --dir <dir> --seeds <list> (--month 2026-03 | --since <date> --until <date> | --all-months) [--top 1000] [--per-month 300] [--accounts 1000] [--max-per-author 0] [--followers <tsv>] [--label <name>]`
 
@@ -371,7 +417,9 @@ keys. A log fetched with the switch off has no likes in it, so turning it on mea
 |---|---|
 | `accounts.tsv` | `id<TAB>did`; ids from 0 in order of first sight, so line n is id n-1 |
 | `subjects.tsv` | `id<TAB>at-uri` for posts that received an event; ids from 1 (0 means none), line n is id n |
-| `repos.tsv` | the resume state, with a header: `did pds rev fetchedAt bytes status handle flags records events posts`; `records` is `collection=count,…`; `flags` holds `no-unauthenticated`, `spilled` (the CAR did not fit in memory) or why a repo was not found |
+| `repos.tsv` | the resume state, with a header: `did pds rev fetchedAt bytes status handle flags records events posts`; `records` is `collection=count,…`; `flags` holds `no-unauthenticated`, `spilled` (the CAR did not fit in memory), why a repo was not found, or why its host was unreachable; `status` is `ok`, `too-big`, `not-found`, `excluded-label` (settled) or `unreachable` (not settled; `fetchedAt` is when it failed). A DID can have more than one row (an `unreachable` row, then a later attempt's); the last wins. The format is unchanged from the first version, so an older log needs no migration |
+| `unreachable.tsv` | `host repos why lastTried retryAfter`: the hosts whose repos are recorded `unreachable` now, rewritten from `repos.tsv` after every fetch; the only place host names of dead PDSes are written |
+| `crawl-top.tsv` | the last crawl round's top `crawl.stableTop` accounts (`rank did`), under a `# month=… round=… stable=…` line: what the next round, a resumed crawl or `frontier` compares with |
 | `events/<yyyy-mm>.bin.zst` | fixed 20-byte little-endian records `src:u32 dst:u32 time:u32 subject:u32 kind:u8 pad[3]`, zstd, one frame per repo; kinds 1 reply, 2 quote, 3 repost, 4 like, 5 mention, 6 follow; the month is the event's own (UTC) |
 | `posts/<yyyy-mm>.jsonl.zst` | the fetched accounts' own posts, one JSON object per line, one frame per repo |
 | `trust/<yyyy-mm>.bin` | the trust vector: `f64` little-endian, indexed by account id (unseen seeds after the log's accounts) |
@@ -428,9 +476,11 @@ Copied from the scraper (`config/client.json`): the generic User-Agent
 overrides it, and a User-Agent naming the show or carrying an address is refused); read-only,
 unauthenticated GETs; at most `perHostConcurrency` (2) requests in flight per host and
 `minIntervalMs` (150) between request starts on a host, with `concurrency` (4) repos at a time
-overall; retries on 429, 5xx and network errors (up to 5, exponential from 1 s), honouring
+overall; retries on 429 and 5xx (up to 5, exponential from 1 s), honouring
 `retry-after` and `ratelimit-reset`, and pausing a host early when `ratelimit-remaining` is
-nearly zero; the hard repo budget and the per-repo ceiling above. `HTTPS_PROXY` and `NO_PROXY`
+nearly zero; a connection-level failure retried once after a 10 s connect timeout, and its host
+left alone for the rest of the run and for a day after (see `trust fetch`, "Dead hosts fail
+fast"); the hard repo budget and the per-repo ceiling above. `HTTPS_PROXY` and `NO_PROXY`
 are honoured, and certificates come from the system store plus `SSL_CERT_FILE` /
 `SSL_CERT_DIR` (rustls with the platform verifier), so a custom CA bundle works.
 
@@ -444,9 +494,11 @@ are honoured, and certificates come from the system store plus `SSL_CERT_FILE` /
 | `time.windowDays`, `time.halfLifeDays` | 90, 30 | the trailing window and the decay |
 | `likes.enabled` | true | see "The likes switch" |
 | `solve.restart`, `tolerance`, `maxIterations`, `top` | 0.15, 1e-9, 200, 1000 | the solver, and rows written per month |
-| `frontier.top`, `stopShare` | 200, 0.05 | how many to list, and when the crawl can stop |
+| `frontier.top`, `stopShare` | 200, 0 | how many to list; an optional extra stop for the crawl, under this unfetched share (0: off) |
 | `rank.top`, `perMonth`, `accounts`, `maxPerAuthor` | 1000, 300, 1000, 0 | posts and threads for one window, per month with `--all-months`, rows in the window's `accounts.tsv`, threads one root author may hold in `threads.tsv` (0: no cap) |
 | `crawl.maxRepos`, `maxRounds` | 200, 8 | `trust crawl`'s budget of repos over the whole crawl, and its rounds |
+| `crawl.stableTop`, `stableOverlap`, `stableSpearman`, `stableRounds` | 200, 0.95, 0.98, 2 | the stopping rule: the top N round against round, the overlap and Spearman a stable round needs, and how many stable rounds running stop the crawl |
+| `fetch.connectTimeoutMs`, `connectRetries`, `retryUnreachableAfterHours` | 10000, 1, 24 | dead hosts: the connect timeout (apart from `timeoutMs`, the wait for each read), retries after a connection-level failure, and when an `unreachable` repo is asked for again |
 | `fetch.*` | see the file | politeness, budget, ceiling, memory limit before spilling to disk, lookback |
 | `optOut.path` | the scraper's `optout.json` | relative to the config's folder |
 | `show.path`, `handlesPath`, `clusterPath` | the root `show.config.json`, the scraper's `show.json` and `cluster.json` | the show's own account, set aside by `trust rank` (see there); each optional, relative to the config's folder |
@@ -472,15 +524,26 @@ Extraction: repo-stream's own sample CARs (real repos shipped with the crate, re
 and not kept) parse with no undecodable record; the 5.2 MB one (3,021 posts, 7,192 likes
 skipped, 3,984 events kept) takes 0.16 s in a release build.
 
-**Not measured.** Nothing has been fetched from Bluesky: plc.directory, the PDS hosts and the
-AppView were unreachable from the container this was built in. The fetch path is tested against
-a local stand-in server (DID documents, getRepo, a 429 with `retry-after`, a missing repo, a
-streamed repo over the ceiling, the budget, resume, the User-Agent), and TLS through the
-container's proxy with its CA bundle was checked against another HTTPS host. Real repo sizes,
-PDS rate limits and the time a pilot takes are what the first pilot run is for. `crawl`,
-`rank` and `trust:compare` have likewise run only on fixtures (6 December 2026): how many rounds
-and repos a crawl needs to get under 5%, how long a window's rank takes, and what the comparison
-shows are unknown until a real window is run both ways.
+**The first real crawl** (December 2026, from the seeds of a real scrape, on a machine that
+could reach Bluesky):
+
+| | |
+|---|---|
+| the 20-repo pilot | 527 MB downloaded in 74 s, 19 MB kept; unfetched share 44.5% |
+| 500 repos fetched `ok` (548 in the log) | about 11 GB downloaded, 229 MB kept; unfetched share 34.8% |
+| repo sizes | median 3 to 15 MB; the largest 225 MB (under the 256 MiB ceiling) |
+| rate limits | no 429 at the configured politeness |
+| solve | 0.12 to 0.19 s a month at 19k accounts; 1.9 s for five months at 100k accounts and about 290k edges |
+| rank | 1.3 s for a 9-day window over 250k actions |
+| dead hosts | four self-hosted PDSes failed every round (a DNS failure, connect timeouts of about 750 s after five retries, a connection reset): the reason for "Dead hosts fail fast" |
+
+The unfetched share, as the crawl widened: 44.5% at 20 repos, 40.0% at 148, 36.8% at 348, 34.8%
+at 548. **It falls about one point per hundred repos**, and more slowly as it goes, while the top
+of the ranking barely changed between those rounds. That is why ranking stability, not the
+share, is the stopping rule: a crawl's size is set by when the top stops moving, or by the
+budget, never by driving the share down. How many rounds and repos the stability rule takes on
+real data is not measured yet: it was added after this crawl, and the next one is the first to
+run it.
 
 ## Tests
 
@@ -509,8 +572,21 @@ shows are unknown until a real window is run both ways.
   and after the vectors are deleted, stale vectors re-solved after a new repo and a new seed
   list, likes off, `--followers`, `--all-months` with `--per-month`, bad windows.
 - `trust crawl` (`tests/fetch.rs`, the same stand-in server): three rounds widening from the
-  seed to the frontier and stopping under the share, the budget stopping it, and a resumed crawl
-  asking for nothing.
+  seed to the frontier and stopping under `frontier.stopShare` when it is set, the budget
+  stopping it, and a resumed crawl asking for nothing; the stability stop after two stable
+  rounds on a world where, once the seed's two friends are fetched, each round adds only an
+  account further down a chain (the rounds while the top three still reorder are not stable,
+  and the crawl stops with accounts left to fetch); a resumed crawl comparing with the
+  `crawl-top.tsv` the last crawl left, its first round (nothing new) not counted.
+- Dead hosts (`tests/fetch.rs`): a PDS on a closed port (refused) and one that accepts and
+  never answers (a short read timeout): each tried once and retried once (connections counted),
+  the second repo on each host skipped without a request, all four recorded `unreachable` with
+  why, the summary line counting hosts without naming them, `unreachable.tsv` naming them; a run
+  an hour later (`TRUST_NOW`) asking for none of them, one 25 hours later asking again; in a
+  crawl, an unreachable account and another on its host never offered again, and `frontier`
+  listing them only after the hours. `log.rs`: a `repos.tsv` in the first version's format, with
+  an `unreachable` row overtaken by a later `ok`, loads unchanged. `solve.rs`: overlap and
+  Spearman on hand-worked lists.
 
 `test/compare.test.mjs` (Node, in the root `npm test`): fixtures in the digest's and `rank`'s
 shapes; the accounts overlap, Spearman, outsiders and least-trusted members; membership.json
@@ -526,7 +602,13 @@ command's files and exit codes; `seeds.mjs` from membership.json, digest.json an
   someone who cleans out old posts looks quieter in the past than they were.
 - Commit signatures are not verified; the PDS named in the DID document is trusted.
 - An unfetched account is dangling by construction, so the ranking leans on the fetched
-  neighbourhood until the unfetched share is small.
+  neighbourhood. The share stays large (a third at 548 repos); the stability rule says the top
+  has stopped moving as the crawl widens, not that the unfetched accounts could not change it.
+- A host found dead stays down for the whole run, so a PDS that was briefly unreachable loses
+  its repos for that run and for the next `retryUnreachableAfterHours`. A connection failure to
+  the PLC directory is never recorded against an account, so a machine that is wholly offline
+  marks no `did:plc` account unreachable; but a network that reaches the directory and not a PDS records
+  that PDS for a day.
 - `solve` holds the window's events and every follow in memory. That is fine for the pilot and
   the first rounds of the frontier; a full-network log would need the months streamed.
 - `subjects.tsv` and `accounts.tsv` are loaded whole on every open.

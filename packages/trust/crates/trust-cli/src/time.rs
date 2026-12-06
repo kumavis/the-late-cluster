@@ -141,7 +141,12 @@ pub fn tid_seconds(rkey: &str) -> Option<i64> {
     Some(((v >> 10) / 1_000_000) as i64)
 }
 
+/// Unix seconds now. `TRUST_NOW` (unix seconds or a date-time) overrides the clock: the tests
+/// use it to stand a run some hours after an earlier one.
 pub fn now() -> i64 {
+    if let Some(t) = std::env::var("TRUST_NOW").ok().and_then(|v| v.trim().parse::<i64>().ok().or_else(|| parse_datetime(&v))) {
+        return t;
+    }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 

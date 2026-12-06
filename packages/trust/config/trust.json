@@ -26,12 +26,12 @@
     "top": 1000
   },
   "frontier": {
-    "$comment": "top: how many unfetched accounts frontier lists. stopShare: the adaptive crawl stops once the trust on unfetched accounts is under this share.",
+    "$comment": "top: how many unfetched accounts frontier lists. stopShare: an optional extra stop for trust crawl, once the trust on unfetched accounts is under this share; 0 is off, the default. A real crawl's share fell about one point per hundred repos (44.5% at 20 repos, 34.8% at 548) while the top of the ranking barely moved, so the crawl stops on ranking stability instead (crawl.stable*).",
     "top": 200,
-    "stopShare": 0.05
+    "stopShare": 0
   },
   "fetch": {
-    "$comment": "Politeness, copied from the scraper (packages/scraper/config/client.json): a generic User-Agent (never a project, show or person name; SCRAPER_USER_AGENT overrides it), read-only and unauthenticated, at most perHostConcurrency requests in flight per host, at least minIntervalMs between request starts on a host, retries on 429, 5xx and network errors honouring retry-after. maxRepos is a hard budget per run (20: the pilot). maxRepoBytes is the per-repo ceiling: a bigger repo is abandoned mid-download and recorded as too-big. memLimitMb: a CAR bigger than this in memory spills to a temporary store under <out>/.tmp/. lookbackDays: events and posts older than this are not kept (a year plus the 90-day window); follows are always kept.",
+    "$comment": "Politeness, copied from the scraper (packages/scraper/config/client.json): a generic User-Agent (never a project, show or person name; SCRAPER_USER_AGENT overrides it), read-only and unauthenticated, at most perHostConcurrency requests in flight per host, at least minIntervalMs between request starts on a host, retries on 429 and 5xx (maxRetries) honouring retry-after. timeoutMs: the wait for each read once connected. connectTimeoutMs: the connect timeout (DNS, TCP, TLS), kept short. connectRetries: retries after a connection-level failure (DNS, refused, reset, TLS, a connect timeout, or no answer at all within timeoutMs); once a PDS host has failed that way, every other repo on it is skipped for the rest of the run, and each is recorded in repos.tsv as unreachable, asked for again only after retryUnreachableAfterHours (the frontier skips it until then). plcDirectory is never marked down. maxRepos is a hard budget per run (20: the pilot). maxRepoBytes is the per-repo ceiling: a bigger repo is abandoned mid-download and recorded as too-big. memLimitMb: a CAR bigger than this in memory spills to a temporary store under <out>/.tmp/. lookbackDays: events and posts older than this are not kept (a year plus the 90-day window); follows are always kept.",
     "userAgent": "weekly-digest-scraper/0.1",
     "plcDirectory": "https://plc.directory",
     "concurrency": 4,
@@ -40,6 +40,9 @@
     "maxRetries": 5,
     "backoffBaseMs": 1000,
     "timeoutMs": 120000,
+    "connectTimeoutMs": 10000,
+    "connectRetries": 1,
+    "retryUnreachableAfterHours": 24,
     "maxRepos": 20,
     "maxRepoBytes": 268435456,
     "memLimitMb": 256,
@@ -53,9 +56,13 @@
     "maxPerAuthor": 0
   },
   "crawl": {
-    "$comment": "trust crawl: fetch the seeds, solve, fetch the frontier, and repeat until the unfetched share is under frontier.stopShare. maxRepos: the budget of repos attempted over the whole crawl (each round's fetch keeps fetch's politeness). maxRounds: fetch-and-solve rounds at most.",
+    "$comment": "trust crawl: fetch the seeds, solve, fetch the frontier, and repeat until the ranking is stable. After each round's solve the top stableTop accounts of the month are compared with the previous round's (kept in <dir>/crawl-top.tsv, so a resumed crawl compares with the last run): a round is stable when at least stableOverlap of them are in both and Spearman's rho on those is at least stableSpearman; the crawl stops after stableRounds stable rounds running (a round that fetched no new repo is not counted either way). It also stops when frontier.stopShare is set and reached, the budget is spent, the rounds run out or nothing is left to fetch. maxRepos: the budget of repos attempted over the whole crawl (each round's fetch keeps fetch's politeness). maxRounds: fetch-and-solve rounds at most.",
     "maxRepos": 200,
-    "maxRounds": 8
+    "maxRounds": 8,
+    "stableTop": 200,
+    "stableOverlap": 0.95,
+    "stableSpearman": 0.98,
+    "stableRounds": 2
   },
   "optOut": {
     "$comment": "The scraper's opt-out list, always applied: an account on it is never fetched or extracted, and is removed as a row and a column before anything is solved. DIDs match directly; a handle matches an account whose DID document named it when it was fetched.",

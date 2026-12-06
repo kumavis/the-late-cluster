@@ -7,7 +7,7 @@ use crate::fetch::{self, FetchArgs, Http};
 use crate::ids::{AccountList, read_list};
 use crate::log::{Log, RepoRow};
 use crate::rank::{self, RankArgs, Window};
-use crate::solve::{self, FrontierArgs, Months, SolveArgs};
+use crate::solve::{self, FrontierArgs, Months, SolveArgs, TopList};
 use crate::time::{Month, days_from_civil, now, parse_datetime};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{BTreeMap, BTreeSet};
@@ -146,6 +146,7 @@ fn cmd_fetch(raw: &[String]) -> Result<i32> {
         since: since(&cfg, &a)?,
         excluded: ex.did_set(),
         excluded_handles: ex.handles.iter().cloned().collect(),
+        now: now(),
     };
     let summary = runtime()?.block_on(fetch::run(&cfg, &mut log, args))?;
     if summary.failed > 0 {
@@ -156,8 +157,9 @@ fn cmd_fetch(raw: &[String]) -> Result<i32> {
 }
 
 /// Fetch the seeds, then solve, fetch the frontier and solve again, round after round, until
-/// the unfetched share is under `frontier.stopShare`, the repo budget is spent, the rounds run
-/// out or nothing is left to fetch.
+/// the top of the ranking holds still (`crawl.stable*`), the unfetched share is under
+/// `frontier.stopShare` when that is set, the repo budget is spent, the rounds run out or
+/// nothing is left to fetch.
 fn cmd_crawl(raw: &[String]) -> Result<i32> {
     let a = Args::parse(raw, &["dir", "seeds", "since", "max-repos", "max-rounds", "max-bytes", "top", "month"])?;
     let cfg = load_config(&a)?;
@@ -176,14 +178,29 @@ fn cmd_crawl(raw: &[String]) -> Result<i32> {
     let rt = runtime()?;
     let http = Arc::new(Http::new(&cfg)?);
     let stop = cfg.frontier.stop_share;
+    let c = &cfg.crawl;
     let mut spent = 0usize;
     let mut failed = 0usize;
+    let mut unreachable: BTreeSet<String> = BTreeSet::new();
     let mut next: Vec<String> = seed_list.dids.clone();
     let mut why = format!("the {rounds} rounds ran out");
+    // The previous round's top list: from this crawl's last round, or a crawl before it.
+    let mut prev = TopList::read(&log);
+    let mut prev_this_run = false;
+    let mut stable = prev.as_ref().map(|p| p.stable).unwrap_or(0);
     eprintln!(
-        "crawl: from {} seeds, a budget of {budget} repos over at most {rounds} rounds; stop under {:.1}% unfetched",
+        "crawl: from {} seeds, a budget of {budget} repos over at most {rounds} rounds; stop when the top {} holds \
+         (overlap at least {:.0}%, Spearman at least {}) for {} rounds running{}{}",
         seed_list.dids.len(),
-        100.0 * stop
+        c.stable_top,
+        100.0 * c.stable_overlap,
+        c.stable_spearman,
+        c.stable_rounds,
+        if stop > 0.0 { format!(", or under {:.1}% unfetched", 100.0 * stop) } else { String::new() },
+        match &prev {
+            Some(p) => format!("; comparing first with the last crawl's round {} ({} stable running)", p.round, p.stable),
+            None => String::new(),
+        }
     );
     for round in 1..=rounds {
         let left = budget.saturating_sub(spent);
@@ -194,38 +211,107 @@ fn cmd_crawl(raw: &[String]) -> Result<i32> {
             since,
             excluded: ex.did_set(),
             excluded_handles: ex.handles.iter().cloned().collect(),
+            now: now(),
         };
         let summary = rt.block_on(fetch::run_with(&http, &cfg, &mut log, args))?;
         spent += summary.attempted;
         failed += summary.failed;
-        let fa = FrontierArgs { seeds: seed_list.clone(), exclude: ex.clone(), month, top };
-        let (frontier, share, m) = solve::frontier(&cfg, &log, &fa)?;
-        let statuses = summary.by_status.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+        unreachable.extend(summary.unreachable.iter().cloned());
+        let fa = FrontierArgs {
+            seeds: seed_list.clone(),
+            exclude: ex.clone(),
+            month,
+            top,
+            now: now(),
+            skip: unreachable.clone(),
+            stable_top: c.stable_top,
+        };
+        let f = solve::frontier(&cfg, &log, &fa)?;
+        let mut statuses = summary.by_status.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+        if summary.hosts_down > 0 {
+            statuses.push_str(&format!("; {} host{} down", summary.hosts_down, if summary.hosts_down == 1 { "" } else { "s" }));
+        }
         let fetched = log.repos.values().filter(|r| r.fetched()).count();
+        let new_data = summary.by_status.get("ok").copied().unwrap_or(0) > 0;
+        // Stability against the previous round. A round that fetched no new repo changes
+        // nothing in the matrix, so it is neither counted nor allowed to break a run.
+        let cmp = prev.as_ref().map(|p| (p, solve::stability(&p.dids, &f.top, c.stable_top)));
+        let stab = match &cmp {
+            None => format!("top {}: no previous round", c.stable_top),
+            Some((p, _)) if p.month != f.month.to_string() => {
+                stable = 0;
+                format!("top {}: the month changed from {} (not compared)", c.stable_top, p.month)
+            }
+            Some((p, s)) => {
+                let holds = s.holds(c.stable_overlap, c.stable_spearman);
+                if new_data {
+                    stable = if holds { stable + 1 } else { 0 };
+                }
+                format!(
+                    "top {}: overlap {:.1}%, Spearman {} vs {}; {}",
+                    c.stable_top,
+                    100.0 * s.overlap,
+                    if s.spearman.is_nan() { "n/a".to_string() } else { format!("{:.3}", s.spearman) },
+                    if prev_this_run { format!("round {}", p.round) } else { "the last crawl".to_string() },
+                    if !new_data {
+                        format!("no new repo, not counted ({stable} of {} stable)", c.stable_rounds)
+                    } else if holds {
+                        format!("stable {stable} of {}", c.stable_rounds)
+                    } else {
+                        format!("not stable (0 of {})", c.stable_rounds)
+                    }
+                )
+            }
+        };
+        if new_data || prev.as_ref().is_none_or(|p| p.month != f.month.to_string()) {
+            let t = TopList { month: f.month.to_string(), round, stable, dids: f.top.clone() };
+            t.write(&log)?;
+            prev = Some(t);
+            prev_this_run = true;
+        }
         println!(
-            "round {round}: fetched {} repos{}; {fetched} repos in the log; {m} unfetched share {:.1}%; frontier {}; budget left {}",
+            "round {round}: fetched {} repos{}, {:.1} MB in {:.0} s; {fetched} repos in the log; {} unfetched share {:.1}%; {stab}; frontier {}; budget left {}",
             summary.attempted,
             if statuses.is_empty() { String::new() } else { format!(" ({statuses})") },
-            100.0 * share,
-            frontier.len(),
+            summary.bytes as f64 / 1e6,
+            summary.seconds,
+            f.month,
+            100.0 * f.share,
+            f.dids.len(),
             budget.saturating_sub(spent)
         );
-        if share < stop {
-            why = format!("the unfetched share is under {:.1}%", 100.0 * stop);
+        if stop > 0.0 && f.share < stop {
+            why = format!("the unfetched share is under {:.1}% (frontier.stopShare)", 100.0 * stop);
+            break;
+        }
+        if stable >= c.stable_rounds {
+            why = format!(
+                "the ranking is stable: the top {} held for {} rounds running (overlap at least {:.0}%, Spearman at least {})",
+                c.stable_top,
+                stable,
+                100.0 * c.stable_overlap,
+                c.stable_spearman
+            );
             break;
         }
         if spent >= budget {
             why = format!("the budget of {budget} repos is spent");
             break;
         }
-        if frontier.is_empty() {
+        if f.dids.is_empty() {
             why = "nothing left that can be fetched".into();
             break;
         }
-        next = frontier;
+        next = f.dids;
     }
+    let hosts = http.down_hosts().len();
     println!(
-        "crawl: stopped: {why}; {spent} repos attempted, {failed} failed and will be asked for again; {} requests",
+        "crawl: stopped: {why}; {spent} repos attempted, {failed} failed and will be asked for again, {} unreachable on {hosts} host{} \
+         (asked for again after {} hours{}); {} requests",
+        unreachable.len(),
+        if hosts == 1 { "" } else { "s" },
+        cfg.fetch.retry_unreachable_after_hours,
+        if hosts > 0 { "; hosts in unreachable.tsv" } else { "" },
         http.requests.load(std::sync::atomic::Ordering::Relaxed)
     );
     Ok(if failed > 0 { 1 } else { 0 })
@@ -367,24 +453,55 @@ fn cmd_frontier(raw: &[String]) -> Result<i32> {
     let cfg = load_config(&a)?;
     let log = Log::open_existing(&label_dir(&a, "dir")?)?;
     let month = a.one("month").map(|m| Month::parse(m).ok_or_else(|| usage(format!("--month: expected YYYY-MM, got {m}")))).transpose()?;
-    let args = FrontierArgs { seeds: seeds(&a)?, exclude: exclusions(&cfg, &a)?, month, top: a.num("top")?.unwrap_or(cfg.frontier.top) };
-    let (dids, share, m) = solve::frontier(&cfg, &log, &args)?;
-    let text: String = dids.iter().map(|d| format!("{d}\n")).collect();
+    let args = FrontierArgs {
+        seeds: seeds(&a)?,
+        exclude: exclusions(&cfg, &a)?,
+        month,
+        top: a.num("top")?.unwrap_or(cfg.frontier.top),
+        now: now(),
+        skip: BTreeSet::new(),
+        stable_top: cfg.crawl.stable_top,
+    };
+    let f = solve::frontier(&cfg, &log, &args)?;
+    let text: String = f.dids.iter().map(|d| format!("{d}\n")).collect();
     match a.one("out") {
         Some(p) => std::fs::write(Path::new(p), &text).with_context(|| format!("writing {p}"))?,
         None => print!("{text}"),
     }
     let stop = cfg.frontier.stop_share;
     eprintln!(
-        "frontier {m}: {} unfetched accounts listed; unfetched share {:.1}% ({})",
-        dids.len(),
-        100.0 * share,
-        if share < stop {
-            format!("under {:.0}%: the crawl can stop", 100.0 * stop)
+        "frontier {}: {} unfetched accounts listed; unfetched share {:.1}%{}",
+        f.month,
+        f.dids.len(),
+        100.0 * f.share,
+        if stop <= 0.0 {
+            String::new()
+        } else if f.share < stop {
+            format!(" (under {:.0}%: frontier.stopShare is reached)", 100.0 * stop)
         } else {
-            format!("fetch these, then solve again; stop under {:.0}%", 100.0 * stop)
+            format!(" (frontier.stopShare: {:.0}%)", 100.0 * stop)
         }
     );
+    // Stability against the last crawl round's top list, when there is one. Read only.
+    let c = &cfg.crawl;
+    match TopList::read(&log) {
+        Some(p) if p.month == f.month.to_string() => {
+            let s = solve::stability(&p.dids, &f.top, c.stable_top);
+            eprintln!(
+                "frontier {}: top {} vs the last crawl round ({}): overlap {:.1}%, Spearman {}; {} (the crawl stops after {} stable rounds running; {} so far)",
+                f.month,
+                c.stable_top,
+                p.round,
+                100.0 * s.overlap,
+                if s.spearman.is_nan() { "n/a".to_string() } else { format!("{:.3}", s.spearman) },
+                if s.holds(c.stable_overlap, c.stable_spearman) { "stable" } else { "not stable" },
+                c.stable_rounds,
+                p.stable
+            );
+        }
+        Some(p) => eprintln!("frontier {}: the last crawl round's top list is for {}; not compared", f.month, p.month),
+        None => eprintln!("frontier {}: no crawl-top.tsv yet; trust crawl compares the ranking round by round", f.month),
+    }
     Ok(0)
 }
 

@@ -460,11 +460,26 @@ pub struct FrontierArgs {
     pub exclude: AccountList,
     pub month: Option<Month>,
     pub top: usize,
+    /// The time to judge `unreachable` rows by: one recorded less than
+    /// `fetch.retryUnreachableAfterHours` before it is not offered.
+    pub now: i64,
+    /// Never offered (the crawl passes the repos found unreachable during it).
+    pub skip: BTreeSet<String>,
+    /// How many of the month's top accounts to return for the stability check.
+    pub stable_top: usize,
 }
 
-/// The highest-trust accounts whose repos are not in the log yet. Returns (DIDs, unfetched
-/// share, month).
-pub fn frontier(cfg: &Config, log: &Log, args: &FrontierArgs) -> Result<(Vec<String>, f64, Month)> {
+pub struct FrontierOut {
+    /// The highest-trust accounts that can still be fetched, best first.
+    pub dids: Vec<String>,
+    pub share: f64,
+    pub month: Month,
+    /// The month's top `stable_top` accounts, fetched or not, best first.
+    pub top: Vec<String>,
+}
+
+/// The highest-trust accounts whose repos are not in the log yet, and the month's top list.
+pub fn frontier(cfg: &Config, log: &Log, args: &FrontierArgs) -> Result<FrontierOut> {
     let pop = Population::new(log, &args.seeds, &args.exclude)?;
     for n in &pop.notes {
         eprintln!("frontier: {n}");
@@ -475,6 +490,138 @@ pub fn frontier(cfg: &Config, log: &Log, args: &FrontierArgs) -> Result<(Vec<Str
     let g = graphs.month(m)?;
     let s = solve(&g.matrix, &pre_trust_checked(&pop)?, &options(cfg), None).map_err(|e| anyhow::anyhow!("{e}"))?;
     let share = pop.unfetched_share(&s.t);
-    let ids = ranked(&pop, &s.t, args.top, |i| pop.fetchable[i]);
-    Ok((ids.into_iter().map(|i| pop.dids[i].clone()).collect(), share, m))
+    let retry = cfg.fetch.retry_unreachable_secs();
+    let offer = |i: usize| {
+        let d = &pop.dids[i];
+        pop.fetchable[i] && !args.skip.contains(d) && !log.repos.get(d).is_some_and(|r| r.waiting(args.now, retry))
+    };
+    let ids = ranked(&pop, &s.t, args.top, offer);
+    let top = ranked(&pop, &s.t, args.stable_top, |_| true).into_iter().map(|i| pop.dids[i].clone()).collect();
+    Ok(FrontierOut { dids: ids.into_iter().map(|i| pop.dids[i].clone()).collect(), share, month: m, top })
+}
+
+/// How much one round's top list agrees with the previous round's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stability {
+    /// Accounts in both lists.
+    pub common: usize,
+    /// `common` over the longer list's length (the configured N once the log is big enough).
+    pub overlap: f64,
+    /// Spearman's rho between the two orders of the accounts in both, each re-ranked 1..k
+    /// among them; 1 when k is 1, and NaN when k is 0.
+    pub spearman: f64,
+}
+
+impl Stability {
+    pub fn holds(&self, min_overlap: f64, min_spearman: f64) -> bool {
+        self.common > 0 && self.overlap >= min_overlap && self.spearman >= min_spearman
+    }
+}
+
+/// Compare two top lists (best first), each cut to `n`.
+pub fn stability(prev: &[String], cur: &[String], n: usize) -> Stability {
+    let (prev, cur) = (&prev[..prev.len().min(n)], &cur[..cur.len().min(n)]);
+    let pos: std::collections::HashMap<&str, usize> = prev.iter().enumerate().map(|(i, d)| (d.as_str(), i)).collect();
+    // The common accounts in the current order, with their previous positions.
+    let in_prev: Vec<usize> = cur.iter().filter_map(|d| pos.get(d.as_str()).copied()).collect();
+    let k = in_prev.len();
+    let longest = prev.len().max(cur.len());
+    let overlap = if longest == 0 { 0.0 } else { k as f64 / longest as f64 };
+    let spearman = match k {
+        0 => f64::NAN,
+        1 => 1.0,
+        _ => {
+            // Re-rank the previous positions 1..k; the current ranks are 1..k in order.
+            let mut order: Vec<usize> = (0..k).collect();
+            order.sort_by_key(|&i| in_prev[i]);
+            let mut prev_rank = vec![0usize; k];
+            for (r, &i) in order.iter().enumerate() {
+                prev_rank[i] = r;
+            }
+            let d2: f64 = (0..k).map(|i| (i as f64 - prev_rank[i] as f64).powi(2)).sum();
+            let k = k as f64;
+            1.0 - 6.0 * d2 / (k * (k * k - 1.0))
+        }
+    };
+    Stability { common: k, overlap, spearman }
+}
+
+/// The last crawl round's top list, kept in `<dir>/crawl-top.tsv` so the next round, or a
+/// resumed crawl, can compare against it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TopList {
+    pub month: String,
+    pub round: usize,
+    /// Stable rounds running when it was written.
+    pub stable: usize,
+    pub dids: Vec<String>,
+}
+
+pub fn top_list_path(log: &Log) -> PathBuf {
+    log.dir.join("crawl-top.tsv")
+}
+
+impl TopList {
+    pub fn read(log: &Log) -> Option<TopList> {
+        let text = std::fs::read_to_string(top_list_path(log)).ok()?;
+        let mut t = TopList::default();
+        for line in text.lines() {
+            if let Some(meta) = line.strip_prefix("# ") {
+                for kv in meta.split_whitespace() {
+                    match kv.split_once('=') {
+                        Some(("month", v)) => t.month = v.to_string(),
+                        Some(("round", v)) => t.round = v.parse().unwrap_or(0),
+                        Some(("stable", v)) => t.stable = v.parse().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+            } else if let Some(did) = line.split('\t').nth(1).filter(|d| d.starts_with("did:")) {
+                t.dids.push(did.to_string());
+            }
+        }
+        Some(t)
+    }
+
+    pub fn write(&self, log: &Log) -> Result<()> {
+        let mut text = format!("# month={} round={} stable={}\nrank\tdid\n", self.month, self.round, self.stable);
+        for (i, d) in self.dids.iter().enumerate() {
+            text.push_str(&format!("{}\t{d}\n", i + 1));
+        }
+        let p = top_list_path(log);
+        let tmp = p.with_extension("tsv.tmp");
+        std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, &p).with_context(|| format!("writing {}", p.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn l(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn stability_of_two_top_lists() {
+        let a = l(&["a", "b", "c", "d"]);
+        let s = stability(&a, &a, 10);
+        assert_eq!((s.common, s.overlap, s.spearman), (4, 1.0, 1.0));
+        // Reversed: rho is -1.
+        let r = l(&["d", "c", "b", "a"]);
+        assert_eq!(stability(&a, &r, 10).spearman, -1.0);
+        // One swapped pair of four: d² = 2, rho = 1 - 12/60 = 0.8.
+        let sw = l(&["a", "c", "b", "d"]);
+        assert!((stability(&a, &sw, 10).spearman - 0.8).abs() < 1e-12);
+        // One replaced: 3 of 4 in common, ranked alike on the overlap.
+        let rep = l(&["a", "b", "x", "d"]);
+        let s = stability(&a, &rep, 10);
+        assert_eq!((s.common, s.overlap, s.spearman), (3, 0.75, 1.0));
+        assert!(!s.holds(0.95, 0.98) && s.holds(0.75, 0.98));
+        // Cut to n before comparing.
+        let s = stability(&l(&["a", "b", "x"]), &l(&["a", "b", "y"]), 2);
+        assert_eq!((s.common, s.overlap), (2, 1.0));
+        let s = stability(&[], &a, 10);
+        assert!(s.spearman.is_nan() && !s.holds(0.0, -1.0));
+    }
 }

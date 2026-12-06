@@ -41,6 +41,8 @@ pub struct Solve {
 #[serde(rename_all = "camelCase")]
 pub struct Frontier {
     pub top: usize,
+    /// An optional extra stop for the crawl: the unfetched share under this. 0 is off.
+    #[serde(default)]
     pub stop_share: f64,
 }
 
@@ -59,6 +61,34 @@ pub struct Fetch {
     pub max_repo_bytes: u64,
     pub mem_limit_mb: usize,
     pub lookback_days: i64,
+    /// The connect timeout (DNS, TCP and TLS), apart from `timeout_ms`, which is the wait
+    /// for each read once connected.
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    /// Retries after a connection-level failure (DNS, refused, reset, TLS, timeout before
+    /// any answer); `max_retries` is for 429 and 5xx.
+    #[serde(default = "default_connect_retries")]
+    pub connect_retries: u32,
+    /// A repo recorded `unreachable` is asked for again only this many hours later.
+    #[serde(default = "default_retry_unreachable_after_hours")]
+    pub retry_unreachable_after_hours: f64,
+}
+
+fn default_connect_timeout_ms() -> u64 {
+    10_000
+}
+fn default_connect_retries() -> u32 {
+    1
+}
+fn default_retry_unreachable_after_hours() -> f64 {
+    24.0
+}
+
+impl Fetch {
+    /// `retry_unreachable_after_hours` in seconds.
+    pub fn retry_unreachable_secs(&self) -> i64 {
+        (self.retry_unreachable_after_hours * 3600.0).round() as i64
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -80,14 +110,22 @@ impl Default for Rank {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(default)]
 pub struct Crawl {
     pub max_repos: usize,
     pub max_rounds: usize,
+    /// The ranking-stability stop: the top `stable_top` accounts of the month, round against
+    /// round, overlapping by at least `stable_overlap` with Spearman's rho on the overlap at
+    /// least `stable_spearman`, for `stable_rounds` rounds running.
+    pub stable_top: usize,
+    pub stable_overlap: f64,
+    pub stable_spearman: f64,
+    pub stable_rounds: usize,
 }
 
 impl Default for Crawl {
     fn default() -> Self {
-        Crawl { max_repos: 200, max_rounds: 8 }
+        Crawl { max_repos: 200, max_rounds: 8, stable_top: 200, stable_overlap: 0.95, stable_spearman: 0.98, stable_rounds: 2 }
     }
 }
 
@@ -196,6 +234,18 @@ impl Config {
         if self.rank.top == 0 || self.rank.per_month == 0 {
             bail!("rank.top and rank.perMonth must be at least 1");
         }
+        if self.crawl.stable_top == 0 || self.crawl.stable_rounds == 0 {
+            bail!("crawl.stableTop and crawl.stableRounds must be at least 1");
+        }
+        if !(0.0..=1.0).contains(&self.crawl.stable_overlap) || !(-1.0..=1.0).contains(&self.crawl.stable_spearman) {
+            bail!("crawl.stableOverlap must be between 0 and 1, crawl.stableSpearman between -1 and 1");
+        }
+        if !(0.0..1.0).contains(&self.frontier.stop_share) {
+            bail!("frontier.stopShare must be at least 0 (0 is off) and under 1");
+        }
+        if self.fetch.retry_unreachable_after_hours < 0.0 {
+            bail!("fetch.retryUnreachableAfterHours must not be negative");
+        }
         check_user_agent(&self.fetch.user_agent)?;
         Ok(())
     }
@@ -240,6 +290,11 @@ mod tests {
         assert_eq!(c.rank.per_month, 300);
         assert_ne!(c.hash, 0);
         assert_eq!(c.rank.max_per_author, 0, "the author cap is off by default");
+        assert_eq!(c.frontier.stop_share, 0.0, "the share stop is off; ranking stability stops the crawl");
+        assert_eq!((c.crawl.stable_top, c.crawl.stable_rounds), (200, 2));
+        assert_eq!((c.crawl.stable_overlap, c.crawl.stable_spearman), (0.95, 0.98));
+        assert_eq!((c.fetch.connect_timeout_ms, c.fetch.connect_retries), (10_000, 1));
+        assert_eq!(c.fetch.retry_unreachable_secs(), 24 * 3600);
         let show = c.show_accounts().unwrap();
         let root: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(c.dir.join("../../../show.config.json")).unwrap()).unwrap();

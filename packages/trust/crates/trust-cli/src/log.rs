@@ -3,7 +3,8 @@
 //! - `accounts.tsv`: `id<TAB>did`, ids from 0 in order of first sight; line n (from 1) is id n-1.
 //! - `subjects.tsv`: `id<TAB>at-uri` for posts that received an event, ids from 1 (0 = none);
 //!   line n is id n.
-//! - `repos.tsv`: one row per repo done (the resume state), with a header line.
+//! - `repos.tsv`: one row per repo done (the resume state), with a header line. A DID can have
+//!   more than one row (an `unreachable` row, then the row of a later attempt); the last wins.
 //! - `events/<yyyy-mm>.bin.zst`: fixed 20-byte little-endian records
 //!   `src:u32 dst:u32 time:u32 subject:u32 kind:u8 pad[3]`, zstd-compressed, one frame
 //!   appended per repo.
@@ -120,7 +121,9 @@ pub struct RepoRow {
     pub rev: String,
     pub fetched_at: i64,
     pub bytes: u64,
-    /// `ok`, `too-big`, `not-found`, `excluded-label` (the profile's `!no-unauthenticated`).
+    /// `ok`, `too-big`, `not-found`, `excluded-label` (the profile's `!no-unauthenticated`), or
+    /// `unreachable` (its host failed at the connection level; not settled: asked for again
+    /// after `fetch.retryUnreachableAfterHours`, counted from `fetched_at`, the time it failed).
     pub status: String,
     pub handle: String,
     pub flags: Vec<String>,
@@ -187,6 +190,10 @@ impl RepoRow {
     /// Asking again would not help (too big, gone, or excluded by its own label).
     pub fn settled(&self) -> bool {
         matches!(self.status.as_str(), "ok" | "too-big" | "not-found" | "excluded-label")
+    }
+    /// Recorded `unreachable` less than `retry_secs` before `now`: not to be asked for yet.
+    pub fn waiting(&self, now: i64, retry_secs: i64) -> bool {
+        self.status == "unreachable" && now < self.fetched_at.saturating_add(retry_secs)
     }
 }
 
@@ -489,5 +496,40 @@ mod tests {
             posts: 6,
         };
         assert_eq!(RepoRow::parse(&r.to_line()).unwrap(), r);
+    }
+
+    #[test]
+    fn a_repos_tsv_written_before_unreachable_existed_still_loads() {
+        // Rows exactly as the first version of `fetch` wrote them, then rows from this one: an
+        // unreachable row, and an unreachable row overtaken by a later successful fetch.
+        let dir = std::env::temp_dir().join(format!("trust-log-old-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old = "\
+did\tpds\trev\tfetchedAt\tbytes\tstatus\thandle\tflags\trecords\tevents\tposts
+did:plc:aaa\thttps://pds.example\t3kaaa\t2026-12-01T10:00:00Z\t1234\tok\ta.test\t-\tapp.bsky.feed.post=3\t5\t3
+did:plc:bbb\thttps://pds.example\t-\t2026-12-01T10:00:01Z\t0\tnot-found\t-\tRepoNotFound\t-\t0\t0
+did:plc:ccc\thttps://pds.example\t-\t2026-12-01T10:00:02Z\t300000000\ttoo-big\tc.test\t-\t-\t0\t0
+did:plc:ddd\thttps://pds.example\t3kddd\t2026-12-01T10:00:03Z\t10\texcluded-label\t-\tno-unauthenticated\t-\t0\t0
+did:plc:eee\thttps://self.example\t-\t2026-12-01T10:00:04Z\t0\tunreachable\t-\trefused\t-\t0\t0
+did:plc:fff\thttps://self.example\t-\t2026-12-01T10:00:05Z\t0\tunreachable\t-\thost-down\t-\t0\t0
+did:plc:fff\thttps://self.example\t3kfff\t2026-12-03T10:00:00Z\t99\tok\tf.test\t-\t-\t1\t0
+";
+        fs::write(dir.join("repos.tsv"), old).unwrap();
+        let log = Log::open(&dir).unwrap();
+        assert_eq!(log.repos.len(), 6);
+        let st = |d: &str| (log.repos[d].status.as_str(), log.repos[d].settled(), log.repos[d].fetched());
+        assert_eq!(st("did:plc:aaa"), ("ok", true, true));
+        assert_eq!(st("did:plc:bbb"), ("not-found", true, false));
+        assert_eq!(st("did:plc:ccc"), ("too-big", true, false));
+        assert_eq!(st("did:plc:ddd"), ("excluded-label", true, false));
+        assert_eq!(st("did:plc:eee"), ("unreachable", false, false));
+        assert_eq!(st("did:plc:fff"), ("ok", true, true), "the later row wins");
+        let e = &log.repos["did:plc:eee"];
+        let t = crate::time::parse_datetime("2026-12-01T10:00:04Z").unwrap();
+        assert!(e.waiting(t + 3600, 24 * 3600));
+        assert!(!e.waiting(t + 24 * 3600, 24 * 3600), "asked for again after the hours");
+        assert!(!log.repos["did:plc:aaa"].waiting(t, 24 * 3600), "only unreachable rows wait");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

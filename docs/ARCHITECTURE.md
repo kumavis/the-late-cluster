@@ -279,11 +279,11 @@ episode. `<seg>` is a segment id.
 | `npm run lookup -- --uri\|--url\|--text\|--author\|--story\|--thread <value> [--dir <digest>] [--fields a,b \| --full]` | print compact exact post records from the newest (or a given) digest |
 | `npm run media -- --dir <digest> --uri <at://…>` | fetch a post's pictures, or a video's thumbnail, from Bluesky's public CDN into `<digest>/media/` and print paths and alt text |
 | `npm run sources -- check <sources.json> [--dir <digest>] [--out <file.md>] [--json]` | the live source check: cited posts unchanged, accounts' bios, labels, pinned and recent posts; exit 1 when something needs a person, 0 with only notes |
-| `npm run trust -- fetch --dids <list> --out data/trust/<label> [--since <date>] [--max-repos 20] [--max-bytes <n>]` | resolve each DID's PDS, download its repo (`com.atproto.sync.getRepo`), extract events and posts into the log while it streams, discard the CAR; resumable from `repos.tsv`; prints the pilot report |
+| `npm run trust -- fetch --dids <list> --out data/trust/<label> [--since <date>] [--max-repos 20] [--max-bytes <n>]` | resolve each DID's PDS, download its repo (`com.atproto.sync.getRepo`), extract events and posts into the log while it streams, discard the CAR; resumable from `repos.tsv`; a host that fails at the connection level is skipped for the rest of the run and its repos recorded `unreachable` until `fetch.retryUnreachableAfterHours`; prints the pilot report (host names of dead PDSes only in `unreachable.tsv`) |
 | `npm run trust -- extract --car <file> --did <did> --out data/trust/<label>` | the same extraction from a CAR on disk |
 | `npm run trust -- solve --dir data/trust/<label> --seeds <list> [--month 2026-03 \| --all-months] [--per-seed]` | monthly local-trust matrices from the log, solved from the seeds; writes `trust/<month>.bin`, `.tsv` and `.per-seed.tsv`; prints the unfetched share |
-| `npm run trust -- frontier --dir data/trust/<label> --seeds <list> [--top 200]` | the highest-trust accounts not yet fetched, one DID per line, for the next `fetch` |
-| `npm run trust -- crawl --dir data/trust/<label> --seeds <list> [--max-repos 200] [--max-rounds 8] [--since <date>\|<n>d]` | fetch the seeds, then solve and fetch the frontier round after round, until the unfetched share is under `frontier.stopShare`, the budget is spent, the rounds run out or nothing is left; one line per round; fetch's politeness throughout |
+| `npm run trust -- frontier --dir data/trust/<label> --seeds <list> [--top 200]` | the highest-trust accounts not yet fetched (and not recently unreachable), one DID per line, for the next `fetch`; with the ranking's stability against the last crawl round when there is one |
+| `npm run trust -- crawl --dir data/trust/<label> --seeds <list> [--max-repos 200] [--max-rounds 8] [--since <date>\|<n>d]` | fetch the seeds, then solve and fetch the frontier round after round, until the month's top `crawl.stableTop` holds still (overlap and Spearman against the previous round, kept in `crawl-top.tsv`, for `crawl.stableRounds` rounds), the budget is spent, the rounds run out, nothing is left, or the unfetched share is under `frontier.stopShare` when that is set (off by default); one line per round; fetch's politeness throughout |
 | `npm run trust -- rank --dir data/trust/<label> --seeds <list> (--month 2026-03 \| --since <date> --until <date> \| --all-months) [--top 1000] [--per-month 300] [--max-per-author 0] [--followers <tsv>]` | posts and threads acted on in the window, scored by the trust of who replied, quoted, reposted or liked (each account once, at its strongest action, never the author, never the show's own account), each action at its own month's trust; the show's posts and threads rooted on them left out and counted; at most `--max-per-author` threads per root author when set; solves a month whose vector is stale; writes `rank/<label>/` (`posts.tsv`, `threads.tsv`, `accounts.tsv`, `hydrate.txt`, `rank.json`), no post text |
 | `npm run trust:compare -- --digest <scrape folder> --rank data/trust/<label>/rank/<label> [--top 30] [--out <dir>]` | the scraper's digest and `trust rank` for the same window, side by side: accounts, stories, what each alone found, concentration; `compare.json` and `compare.md` under `data/` (private, never committed, no post text); refuses windows more than a day apart (Node builtins only) |
 | `node packages/trust/bin/seeds.mjs --from <scrape folder> [--out <file>]` | the seeds' DIDs, one per line, from the scraper's `membership.json` or `digest.json`, the opt-out list applied |
@@ -447,10 +447,17 @@ through the seeds' eyes, and sets that beside what the scraper found for the sam
   relationships are computed with and never committed.
 - **Politeness** is the scraper's: the generic User-Agent, read-only and unauthenticated, two
   requests in flight per host, backoff that honours `retry-after`, a hard budget of repos per
-  run (20 by default: the pilot) and a size ceiling per repo.
-- **The adaptive crawl:** fetch the seeds, solve, fetch the `frontier`, repeat until the trust on
-  unfetched accounts is under 5%. `trust crawl` runs that loop as one command, with a budget of
-  repos and of rounds.
+  run (20 by default: the pilot) and a size ceiling per repo. A dead host fails fast: a 10 s
+  connect timeout and one retry for a connection-level failure, then the host is skipped for
+  the rest of the run and its repos are recorded `unreachable` (not settled) and asked for
+  again a day later. The summaries count dead hosts and never name them (a self-hosted PDS can
+  identify a person); the names are only in the gitignored `unreachable.tsv`.
+- **The adaptive crawl:** fetch the seeds, solve, fetch the `frontier`, repeat until the top of
+  the ranking holds still: the month's top 200 overlapping the previous round's by 95% with
+  Spearman 0.98 on the overlap, two rounds running. `trust crawl` runs that loop as one command,
+  with a budget of repos and of rounds. Not the unfetched share: on the first real crawl it fell
+  about one point per hundred repos (44.5% at 20, 34.8% at 548) while the top barely moved, so a
+  5% stop was out of reach; `frontier.stopShare` remains as an optional extra stop, off.
 - **Ranking posts.** `trust rank` scores each post acted on in a window by Σ over the distinct
   accounts that replied to, quoted, reposted or liked it of trust in the action's month × the
   action's weight, each account once at its strongest action and never the post's author;
