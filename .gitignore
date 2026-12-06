@@ -14,6 +14,9 @@ episodes/*/public/
 # a build's temp and swap folders (dist/episodes/.<id>.new-<pid>, .old-<pid>)
 dist/episodes/.*
 
+# the trust package's Rust build (its outputs go to data/trust/, under /data/ above)
+/packages/trust/target/
+
 # a Vite build run by hand inside the studio
 packages/show/dist/
 

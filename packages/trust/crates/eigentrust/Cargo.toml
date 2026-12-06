@@ -1,0 +1,11 @@
+[package]
+name = "eigentrust"
+description = "Sparse, row-parallel, deterministic EigenTrust (personalised PageRank) over a transposed CSR matrix"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[dependencies]
+rayon = "1.12.0"

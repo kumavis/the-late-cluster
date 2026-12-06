@@ -24,7 +24,7 @@ npm run scrape -- --no-cache            # ignore the response cache
 npm run scrape -- --prune-cache         # delete the week's response cache after a successful run
 npm run scrape -- --ledger docs/ledger  # where the ledger is (default docs/ledger)
 npm run scrape -- --seeds did:plc:a,did:plc:b   # these seeds only, for a comparison
-npm run scrape -- --membership-only     # the cluster only: membership.json, no posts
+npm run scrape -- --membership-only     # the cluster only: membership.json, no posts (a full run writes it too)
 npm run lookup -- --text "pen plotter"  # find exact records in the newest digest (compact)
 npm run media -- --dir data/weeks/2026-W47 --uri at://...   # fetch a post's pictures to look at
 npm run sources -- check episodes/<id>/production/sources.json [--json]   # the live source check
@@ -67,6 +67,7 @@ Written to `data/weeks/<week>/` at the repo root (gitignored), or to `--out`:
 |---|---|
 | `posts.jsonl` | every kept post in the window, one JSON object per line, oldest first |
 | `digest.json` | `format: late-cluster-digest/1`: window (with its `source`), run metadata, stats, overview, `sections` (`games`, `built`, `aboutShow`, `newVoices`, `interview`, `performableThreads`), ranked `stories`, `appendices`, `members`, `authors`, `ledger`, `coverage` |
+| `membership.json` | `format: late-cluster-membership/1`: the window, the `seeds` (`did`, `handle`, `reason`), the selection counts, the `members` with their `rule`, membership `score` and `signals`, and the accounts `cut` by the cap. The same file `--membership-only` writes alone; in a full run its members are exactly the digest's (anyone consent removed after selection is dropped). `packages/trust` reads it for seeds and `trust:compare` for the members' order |
 | `coverage.md` | the coverage report for the scope review; see "Coverage" |
 | `digest.md` | the same for a writer with ten minutes, in this order: the week at a glance; **Community games** (Top Chicken as a segment); **Built this week**; **New voices**; **Interview material**; **Threads you could perform**; the top 15 stories with their best unmarked posts quoted and linked (stories left out for consent without headlines; marked posts listed, not quoted); then appendices (A most active accounts, B links that circulated, C phrases that spiked, D "X week" declarations, E how it was made) |
 | `skeletons/` | a card skeleton per story (`<id>.json`), `index.json`, and `by-post.json` (post address to skeleton id); see "Skeletons and lanes" |
@@ -140,6 +141,10 @@ few that look the same, profiles and follow lists, are deliberately fetched fres
 window: a profile is where an account says not to be quoted, and that must be current.
 Collection keeps `collection.profileReserve` (250) requests back from the baseline sample so
 the profile checks at the end always fit the budget.
+`api.getProfiles(client, actors, { fresh: true })` reads no profile from the cache (the answers are
+still written); the scrape itself does not use it, `npm run trust:lanes` (packages/trust, "Trust
+lanes") does, together with `collect.js`'s exported `slimProfile` and `privateProfile`, to build
+skeletons for threads outside the digest with this package's own code.
 
 A post record holds: `uri`, `url` (bsky.app), `authorDid`, `handle`, `displayName`, `text`,
 `createdAt`, `indexedAt`, `time` (effective time: `createdAt` unless it disagrees with

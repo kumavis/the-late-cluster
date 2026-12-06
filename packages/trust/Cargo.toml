@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/eigentrust", "crates/trust-cli"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+publish = false
+version = "0.1.0"
+
+[profile.release]
+debug = "line-tables-only"

@@ -71,12 +71,12 @@ function threadAuthors(node, out = [], depth = 0) {
 /** The few profile fields kept: follower count is for the small-account rule (R7). */
 const labelVals = (p) => [...new Set((p.labels ?? []).map((l) => l?.val ?? l).filter((v) => typeof v === 'string'))].sort()
 // Stated pronouns cross to other roles (the phrase only; the bio stays private): README "Pronouns".
-const slimProfile = (p) => { const pr = pronounsOf(p); return { did: p.did, handle: p.handle, displayName: p.displayName?.trim() || null, followersCount: p.followersCount ?? null, labels: labelVals(p), pronouns: pr.pronouns, ...(pr.review ? { pronounsReview: true } : {}) } }
+export const slimProfile = (p) => { const pr = pronounsOf(p); return { did: p.did, handle: p.handle, displayName: p.displayName?.trim() || null, followersCount: p.followersCount ?? null, labels: labelVals(p), pronouns: pr.pronouns, ...(pr.review ? { pronounsReview: true } : {}) } }
 /**
  * What the run keeps privately about an account, for the bio pass and the auditor
  * (`private/profiles.json`, never read by other roles): the description and labels as read.
  */
-const privateProfile = (p) => { const pr = pronounsOf(p); return { did: p.did, handle: p.handle, displayName: p.displayName?.trim() || null, description: typeof p.description === 'string' ? p.description : '', labels: labelVals(p), pinnedPost: p.pinnedPost?.uri ?? null, pronouns: pr.pronouns, ...(pr.review ? { pronounsReview: { statements: pr.statements } } : {}) } }
+export const privateProfile = (p) => { const pr = pronounsOf(p); return { did: p.did, handle: p.handle, displayName: p.displayName?.trim() || null, description: typeof p.description === 'string' ? p.description : '', labels: labelVals(p), pinnedPost: p.pinnedPost?.uri ?? null, pronouns: pr.pronouns, ...(pr.review ? { pronounsReview: { statements: pr.statements } } : {}) } }
 
 export async function collect({ client, config, window, consent, log = () => {}, membershipOnly = false }) {
   const { cluster } = config

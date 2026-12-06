@@ -132,6 +132,25 @@ export async function writeOutputs(out, files, dirs = {}) {
   }
 }
 
+/**
+ * membership.json: the seeds and the cluster's members with their membership scores. Written by
+ * `--membership-only`, and beside the digest by a full run (the same data, so `trust` and
+ * `trust:compare` can use it). `isExcluded` drops anyone consent removed after selection, so a
+ * full run's file lists exactly the digest's members.
+ */
+export function membershipFile({ window, config, members, selection, requests, isExcluded = () => false }) {
+  return {
+    format: 'late-cluster-membership/1', window: { label: window.label, start: new Date(window.start).toISOString(), end: new Date(window.end).toISOString() },
+    seeds: config.cluster.seeds.filter((s) => !(s.did && isExcluded(s.did))).map((s) => ({ did: s.did, handle: s.handle, reason: s.reason })),
+    seedsSkipped: config.cluster.seedsSkipped ?? [],
+    showFollows: config.cluster.showFollows ?? null,
+    selection: { considered: selection.considered, qualified: selection.qualified, cut: selection.cut },
+    members: members.filter((x) => !isExcluded(x.did)).map((x) => ({ did: x.did, handle: x.handle, rule: x.rule, score: x.score, signals: x.signals })),
+    cut: selection.cutRows.filter((x) => !isExcluded(x.did)).map((x) => ({ did: x.did, handle: x.handle, rule: x.rule, score: x.score })),
+    requests,
+  }
+}
+
 /** Identical warnings once each, with a count. */
 export function collapse(list) {
   const counts = new Map()
@@ -205,16 +224,7 @@ export async function run(argv = process.argv.slice(2), env = process.env) {
 
   const c = await collect({ client, config, window, consent, log, membershipOnly: args['membership-only'] })
   if (c.membershipOnly) {
-    const m = {
-      format: 'late-cluster-membership/1', window: { label: window.label, start: new Date(window.start).toISOString(), end: new Date(window.end).toISOString() },
-      seeds: config.cluster.seeds.map((s) => ({ did: s.did, handle: s.handle, reason: s.reason })),
-      seedsSkipped: config.cluster.seedsSkipped ?? [],
-      showFollows: config.cluster.showFollows ?? null,
-      selection: { considered: c.selection.considered, qualified: c.selection.qualified, cut: c.selection.cut },
-      members: c.members.map((x) => ({ did: x.did, handle: x.handle, rule: x.rule, score: x.score, signals: x.signals })),
-      cut: c.selection.cutRows.map((x) => ({ did: x.did, handle: x.handle, rule: x.rule, score: x.score })),
-      requests: client.stats.requests,
-    }
+    const m = membershipFile({ window, config, members: c.members, selection: c.selection, requests: client.stats.requests })
     await writeFile(join(out, 'membership.json'), JSON.stringify(m, null, 2) + '\n')
     process.stdout.write(`membership: ${m.members.length} members, ${m.selection.qualified} qualified, ${m.selection.cut} cut; ${client.stats.requests} requests (${client.stats.cacheHits} cached) -> ${join(out, 'membership.json')}\n`)
     return { membership: m, out }
@@ -368,7 +378,8 @@ export async function run(argv = process.argv.slice(2), env = process.env) {
 
   // The last line of defence: nothing written may still hold an excluded account's DID,
   // handle or profile link, whichever section it reached (README "Naming an excluded account").
-  const scrubbed = consent.scrub(digest) + consent.scrub(d.posts) + consent.scrub([...sk.files.values()]) + consent.scrub(sk.lanes) + consent.scrub(reviewers)
+  const membership = membershipFile({ window, config, members: c.members, selection: c.selection, requests: client.stats.requests, isExcluded: (did) => consent.excludedDid(did) })
+  const scrubbed = consent.scrub(membership) + consent.scrub(digest) + consent.scrub(d.posts) + consent.scrub([...sk.files.values()]) + consent.scrub(sk.lanes) + consent.scrub(reviewers)
   // A description may name an excluded account; that is expected, and redacted all the same.
   consent.scrub(priv.file)
   if (scrubbed) digest.run.warnings.push(`consent: ${scrubbed} strings still named an excluded account after filtering and were redacted at the end; a rule missed them, so report it`)
@@ -376,6 +387,7 @@ export async function run(argv = process.argv.slice(2), env = process.env) {
   await writeOutputs(out, {
     'posts.jsonl': d.posts.map((p) => JSON.stringify(p)).join('\n') + (d.posts.length ? '\n' : ''),
     'digest.json': JSON.stringify(digest, null, 2) + '\n',
+    'membership.json': JSON.stringify(membership, null, 2) + '\n',
     'digest.md': renderMarkdown(digest),
     'coverage.md': renderCoverage(digest.coverage, digest.window),
   }, {

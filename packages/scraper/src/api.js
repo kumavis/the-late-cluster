@@ -5,15 +5,16 @@ import { BudgetExhausted, XrpcError, buildUrl } from './http.js'
 
 /**
  * Profiles, 25 per request, in parallel through the client's concurrency limit. A batch that
- * fails (or runs out of budget) is skipped; the rest are still returned.
+ * fails (or runs out of budget) is skipped; the rest are still returned. `fresh` reads nothing
+ * from the cache (the answers are still written), for a profile that must be current.
  */
-export async function getProfiles(client, actors, { onError } = {}) {
+export async function getProfiles(client, actors, { onError, fresh = false } = {}) {
   // Profiles are cached one per actor as well as per request, so a changed set of accounts
   // (which changes every batch's URL) does not refetch the ones already seen.
   const cached = []
   const todo = []
   for (const a of actors) {
-    const hit = await client.readCache(profileKey(a))
+    const hit = fresh ? null : await client.readCache(profileKey(a))
     if (hit?.status === 200) { cached.push(hit.body); client.stats.cacheHits++ }
     else todo.push(a)
   }
@@ -21,7 +22,7 @@ export async function getProfiles(client, actors, { onError } = {}) {
   for (let i = 0; i < todo.length; i += 25) batches.push(todo.slice(i, i + 25))
   const results = await Promise.all(batches.map(async (b) => {
     try {
-      const got = (await client.get('app.bsky.actor.getProfiles', { actors: b })).profiles ?? []
+      const got = (await client.get('app.bsky.actor.getProfiles', { actors: b }, { fresh })).profiles ?? []
       for (const p of got) {
         await client.writeCache(profileKey(p.did), 200, p)
         if (p.handle) await client.writeCache(profileKey(p.handle), 200, p)

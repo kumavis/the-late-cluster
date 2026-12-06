@@ -10,6 +10,7 @@ import { loadConfig } from '../src/config.js'
 import { isoWeekWindow } from '../src/window.js'
 import { featuredLookup } from '../src/ledger.js'
 import { buildCoverage, renderCoverage } from '../src/coverage.js'
+import { membershipFile } from '../src/run.js'
 import { post, actor, profile, ACCOUNTS, uriOf, chickenText } from './fixtures/synthetic.js'
 
 const W = isoWeekWindow('2026-W46') // 9-16 Nov 2026
@@ -450,4 +451,21 @@ test('the run keeps profile descriptions privately, and reads them for repost no
   const quiet = priv.file.accounts.find((a) => a.did === ACCOUNTS.quiet.did)
   assert.equal(quiet.bioReview.kind, 'direct')
   assert.equal(priv.counts.bioReviewByKind.direct, 1)
+})
+
+// A full run writes membership.json beside the digest (it once wrote it only with
+// --membership-only), so trust:compare can order members by their membership score.
+test('membership.json from a full run: every digest member, with its score, nobody excluded', async () => {
+  const { c, d, consent, config } = await runFake({ showFollows: true })
+  const m = membershipFile({ window: W, config, members: c.members, selection: c.selection, requests: 7, isExcluded: (did) => consent.excludedDid(did) })
+  assert.equal(m.format, 'late-cluster-membership/1')
+  assert.equal(m.window.label, W.label)
+  assert.equal(m.requests, 7)
+  const byDid = new Map(m.members.map((x) => [x.did, x]))
+  assert.ok(d.members.length > 0)
+  for (const x of d.members) assert.ok(Number.isFinite(byDid.get(x.did)?.score), `${x.handle} has a membership score`)
+  assert.deepEqual([...byDid.keys()].sort(), c.members.map((x) => x.did).filter((did) => !consent.excludedDid(did)).sort())
+  assert.ok(m.seeds.length > 0 && m.seeds.every((s) => s.did && s.did !== ACCOUNTS.ghost.did))
+  assert.ok(!JSON.stringify(m).includes(ACCOUNTS.ghost.did) && !JSON.stringify(m).includes('ghost.example.test'))
+  assert.ok(Number.isFinite(m.selection.considered))
 })

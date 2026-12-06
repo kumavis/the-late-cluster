@@ -1,0 +1,95 @@
+{
+  "$comment": "The trust package's settings: how a month's local trust is weighted, how it is solved, and how repos are fetched. See packages/trust/README.md 'Config'. Paths are relative to this file's folder.",
+  "weights": {
+    "$comment": "Raw weight i->j for month M = follow * [i follows j, created before the end of M] + ln(1 + sum over i's events towards j of kind * 2^(-age / halfLifeDays)), for events in the windowDays before the end of M, age measured from the end of M. Each row is then normalised by its sum.",
+    "reply": 3,
+    "quote": 3,
+    "repost": 2,
+    "like": 1,
+    "mention": 1,
+    "follow": 2
+  },
+  "time": {
+    "$comment": "windowDays: how far back from the end of a month events count. halfLifeDays: an event this old counts half. Follows are not windowed: a follow counts from its creation until it is deleted, and the repo only holds the ones still standing.",
+    "windowDays": 90,
+    "halfLifeDays": 30
+  },
+  "likes": {
+    "$comment": "On by the owner's ruling of 6 December 2026: likes are public records and the show may read them to decide where it looks. Who liked what is computed with and never committed, quoted or shown. When false, fetch and extract skip like records while parsing (no like event is written) and solve ignores any like event already in a log; only the number of like records in a repo is counted.",
+    "enabled": true
+  },
+  "solve": {
+    "$comment": "restart: the restart weight a in t' = (1-a)(C^T t + d p) + a p: the share of trust sent back to the seeds each step, so a lower restart reaches further from the seeds. solve, frontier, crawl and rank take --restart <a> to try another value without editing this file; vectors solved that way are kept under trust/restart-<a>/ beside the default ones, and rank's default label gains -restart-<a>. Stops when the L1 change is under tolerance, or after maxIterations. top: rows written to trust/<month>.tsv and per-seed.tsv.",
+    "restart": 0.15,
+    "tolerance": 1e-9,
+    "maxIterations": 200,
+    "top": 1000
+  },
+  "frontier": {
+    "$comment": "top: how many unfetched accounts frontier lists. stopShare: an optional extra stop for trust crawl, once the trust on unfetched accounts is under this share; 0 is off, the default. A real crawl's share fell about one point per hundred repos (44.5% at 20 repos, 34.8% at 548) while the top of the ranking barely moved, so the crawl stops on ranking stability instead (crawl.stable*).",
+    "top": 200,
+    "stopShare": 0
+  },
+  "fetch": {
+    "$comment": "Politeness, copied from the scraper (packages/scraper/config/client.json): a generic User-Agent (never a project, show or person name; SCRAPER_USER_AGENT overrides it), read-only and unauthenticated, at most perHostConcurrency requests in flight per host, at least minIntervalMs between request starts on a host, retries on 429 and 5xx (maxRetries) honouring retry-after. timeoutMs: the wait for each read once connected. connectTimeoutMs: the connect timeout (DNS, TCP, TLS), kept short. connectRetries: retries after a connection-level failure (DNS, refused, reset, TLS, a connect timeout, or no answer at all within timeoutMs); once a PDS host has failed that way, every other repo on it is skipped for the rest of the run, and each is recorded in repos.tsv as unreachable, asked for again only after retryUnreachableAfterHours (the frontier skips it until then). plcDirectory is never marked down. maxRepos is a hard budget per run (20: the pilot). maxRepoBytes is the per-repo ceiling: a bigger repo is abandoned mid-download and recorded as too-big. memLimitMb: a CAR bigger than this in memory spills to a temporary store under <out>/.tmp/. lookbackDays: events and posts older than this are not kept (a year plus the 90-day window); follows are always kept.",
+    "userAgent": "weekly-digest-scraper/0.1",
+    "plcDirectory": "https://plc.directory",
+    "concurrency": 4,
+    "perHostConcurrency": 2,
+    "minIntervalMs": 150,
+    "maxRetries": 5,
+    "backoffBaseMs": 1000,
+    "timeoutMs": 120000,
+    "connectTimeoutMs": 10000,
+    "connectRetries": 1,
+    "retryUnreachableAfterHours": 24,
+    "maxRepos": 20,
+    "maxRepoBytes": 268435456,
+    "memLimitMb": 256,
+    "lookbackDays": 455
+  },
+  "rank": {
+    "$comment": "trust rank: a post's score is the sum, over the distinct accounts that replied to, quoted, reposted or liked it in the window, of that account's trust in the month of the action times the action's weight (weights.reply, quote, repost, like; no decay inside the window), each account counted once per post at its strongest action and never the post's own author. top: posts and threads written for one window. perMonth: posts and threads kept per month with --all-months, where each month is ranked exactly as a --month run ranks it (the featured factors, then maxPerAuthor, then the cut, all within the month) before the months are put in one file. accounts: rows in the window's accounts.tsv. maxPerAuthor: at most this many threads by one root author in threads.tsv, per month with --all-months (later ones are skipped and counted in rank.json); 0 is no cap, and the default. Follower counts are not in the log (they come from the AppView), so a size-adjusted ranking needs --followers.",
+    "top": 1000,
+    "perMonth": 300,
+    "accounts": 1000,
+    "maxPerAuthor": 0,
+    "outside": {
+      "$comment": "trust rank --members <membership.json>: outside.tsv and outside-threads.tsv, the posts (and threads rooted) by accounts that are not in the cluster (not a member, not a seed, not the show, not excluded), scored only by the cluster's own actions on them (members and seeds, each once at its strongest action, weighted by trust as above). minMemberActors: at least this many distinct cluster accounts acted on it, so one fan cannot carry a post. maxPerAuthor: at most this many posts, and threads, by one author (0: no cap). minHops: when above 0, leave out authors known to be fewer than this many follow hops from the seeds (an author with no known path is kept). top: rows written to each file.",
+      "minMemberActors": 3,
+      "maxPerAuthor": 2,
+      "minHops": 0,
+      "top": 300
+    },
+    "featured": {
+      "$comment": "Dampening the people the show featured recently, so the ranking stops handing back the same guests (the owner's request, 6 December 2026). path: the ledger's tracker (keyed by DID: { handle, appearances: [{ episode, date, role, aired? }] }); its folder's <episode-id>.json files say which episodes aired and in what order, read as the scraper reads them (aired unless aired is false or status is draft; ordered by date, else airDate, else the date in episodesPath/<id>/episode.json; undated last; an episode dated after the window's end has not aired yet). An appearance with aired false, or in an episode that did not air, does not count. An author whose most recent counted appearance was k aired episodes ago (k = 1: the latest) has the score of every post they wrote and every thread they rooted multiplied by 1 - (1 - lastFactor) * recovery^(k-1): 0.5, 0.75, 0.875, ... with these values. Their own likes and replies still count at full trust, and the solve does not read the ledger. roles: null counts every role, or a list such as [\"spoke\"]. trust rank --featured-factor <x> replaces lastFactor for one run, --no-featured turns it off, --as-of-episode <id> counts k as if that were the latest aired episode. asOf: the point the ledger is read as of. \"window\" (the default): the window's end, and with --all-months each month's own end, so an episode that aired later dampens nobody in that month: right for re-running a past window as it stood. \"now\": the ledger as it stands when the command runs (TRUST_NOW overrides the clock), every aired episode counting in every month: right for a look back made today, so today's guests do not come back at full score in the months before their episode. trust rank --featured-as-of window|now overrides it for one run; --as-of-episode is refused beside \"now\". countEmptyEpisodes: true counts every aired episode in k; false skips an aired episode in which nobody has a counted appearance (trust rank --skip-empty-episodes sets it false for one run).",
+      "path": "../../../docs/ledger/featured.json",
+      "episodesPath": "../../../episodes",
+      "enabled": true,
+      "lastFactor": 0.5,
+      "recovery": 0.5,
+      "roles": null,
+      "countEmptyEpisodes": true,
+      "asOf": "window"
+    }
+  },
+  "crawl": {
+    "$comment": "trust crawl: fetch the seeds, solve, fetch the frontier, and repeat until the ranking is stable. After each round's solve the top stableTop accounts of the month are compared with the previous round's (kept in <dir>/crawl-top.tsv, so a resumed crawl compares with the last run): a round is stable when at least stableOverlap of them are in both and Spearman's rho on those is at least stableSpearman; the crawl stops after stableRounds stable rounds running (a round that fetched no new repo is not counted either way). It also stops when frontier.stopShare is set and reached, the budget is spent, the rounds run out or nothing is left to fetch. maxRepos: the budget of repos attempted over the whole crawl (each round's fetch keeps fetch's politeness). maxRounds: fetch-and-solve rounds at most.",
+    "maxRepos": 200,
+    "maxRounds": 8,
+    "stableTop": 200,
+    "stableOverlap": 0.95,
+    "stableSpearman": 0.98,
+    "stableRounds": 2
+  },
+  "optOut": {
+    "$comment": "The scraper's opt-out list, always applied: an account on it is never fetched or extracted, and is removed as a row and a column before anything is solved. DIDs match directly; a handle matches an account whose DID document named it when it was fetched.",
+    "path": "../../scraper/config/optout.json"
+  },
+  "show": {
+    "$comment": "The show's own account, as the scraper names it: show.config.json's bluesky.did and handle, the scraper's show.json handles (DIDs, or handles matched where a fetched repo's DID document named one) and its cluster.json showAccount.did (an override). trust rank leaves out the show's posts and every thread rooted on one, and never counts the show as an actor (the digest sets posts about the show aside for the reviewers). Solve is unchanged: the show is not a seed, its follows are.",
+    "path": "../../../show.config.json",
+    "handlesPath": "../../scraper/config/show.json",
+    "clusterPath": "../../scraper/config/cluster.json"
+  }
+}
