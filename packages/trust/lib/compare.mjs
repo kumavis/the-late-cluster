@@ -6,12 +6,16 @@
 // through the scraper's own opt-out logic (its Consent class and config/optout.json), and
 // posts the digest marks `redacted`, about the show or consent-marked, and stories it leaves
 // out for consent or moves to the reviewers, are withheld from both sides before anything is
-// ranked or printed; they are counted, never named.
+// ranked or printed; they are counted, never named. The show's own account is set aside on the
+// trust side to match: its posts, and every thread rooted on one, are withheld and counted.
 
 import { readFileSync, existsSync, statSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Consent, exclusionReasons } from '../../scraper/src/consent.js'
+import { loadConfig } from '../../scraper/src/config.js'
+import { showDids } from '../../scraper/src/tagged.js'
+import { readShowDid } from '../../scraper/src/run.js'
 
 export const REPO = fileURLToPath(new URL('../../..', import.meta.url))
 export const OPTOUT = join(REPO, 'packages', 'scraper', 'config', 'optout.json')
@@ -71,6 +75,22 @@ export function loadOptOut(path = OPTOUT) {
   return o
 }
 
+/**
+ * The show's own account, as the scraper resolves it (src/tagged.js showDids: show.config.json's
+ * bluesky.did unless cluster.json's showAccount.did overrides it, and any DID among show.json's
+ * handles), with both DIDs kept when they differ, and the handles in show.json and
+ * show.config.json, matched below against every handle either side has seen.
+ */
+export function loadShow({ repo = REPO, configDir } = {}) {
+  const config = loadConfig(configDir)
+  const fromRoot = readShowDid(repo)
+  const dids = showDids({ ...config, cluster: { ...config.cluster, showAccount: { ...(config.cluster.showAccount ?? {}), did: config.cluster.showAccount?.did ?? fromRoot } } }, [fromRoot])
+  let rootHandle = null
+  try { rootHandle = JSON.parse(readFileSync(join(repo, 'show.config.json'), 'utf8')).bluesky?.handle ?? null } catch { /* none */ }
+  const handles = [...new Set([rootHandle, ...(config.show?.handles ?? [])].filter((h) => typeof h === 'string' && h && !h.startsWith('did:')).map((h) => h.toLowerCase().replace(/^@/, '')))]
+  return { dids: [...dids].sort(), handles }
+}
+
 /** Spearman's rho for pairs of distinct ranks (no ties): 1 - 6 Σd² / (n(n²-1)). */
 export function spearman(pairs) {
   const n = pairs.length
@@ -90,12 +110,20 @@ export function spearman(pairs) {
 const share = (n, d) => (d ? Math.round((n / d) * 1000) / 1000 : null)
 const pct = (x) => (x == null ? 'n/a' : `${Math.round(x * 100)}%`)
 
-/** Share of `items` from their ten most frequent authors. */
+/** Authors holding this many of a side's top N are listed by name in "Concentration". */
+export const REPEAT_AUTHOR_MIN = 3
+/** How many of the strongest trust accounts that are not members are listed. */
+export const OUTSIDERS = 15
+/** How many of the members trust ranks lowest are listed. */
+export const LEAST = 10
+
+/** Share of `items` from their ten most frequent authors, and every author holding REPEAT_AUTHOR_MIN or more. */
 function topAuthorShare(authors) {
   const by = new Map()
   for (const a of authors) if (a) by.set(a, (by.get(a) ?? 0) + 1)
   const counts = [...by.values()].sort((a, b) => b - a)
-  return { items: authors.length, authors: by.size, top10: share(counts.slice(0, 10).reduce((s, x) => s + x, 0), authors.length) }
+  const repeated = [...by].filter(([, k]) => k >= REPEAT_AUTHOR_MIN).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+  return { items: authors.length, authors: by.size, top10: share(counts.slice(0, 10).reduce((s, x) => s + x, 0), authors.length), repeated }
 }
 
 /**
@@ -103,11 +131,12 @@ function topAuthorShare(authors) {
  * @param {object} a.digest   from loadDigest
  * @param {object} a.rank     from loadRank
  * @param {object} a.optOut   the scraper's optout.json
+ * @param {object} [a.show] the show's own account: { dids, handles } (loadShow)
  * @param {number} a.top
  * @param {boolean} a.allowWindowMismatch
  * @returns {{ json, md }}
  */
-export function compare({ digest: D, rank: R, optOut, top = 30, allowWindowMismatch = false }) {
+export function compare({ digest: D, rank: R, optOut, show = { dids: [], handles: [] }, top = 30, allowWindowMismatch = false }) {
   const digest = D.digest
   const meta = R.meta
 
@@ -132,7 +161,16 @@ export function compare({ digest: D, rank: R, optOut, top = 30, allowWindowMisma
   for (const m of members) consent.see(m.did, m.handle, m.displayName)
   for (const r of R.accounts) if (r.handle && r.handle !== '-') consent.see(r.did, r.handle)
   const excluded = (did) => !did || consent.excludedDid(did)
-  const withheld = { accounts: 0, digestStories: 0, trustPosts: 0, trustThreads: 0 }
+  const withheld = { accounts: 0, digestStories: 0, trustPosts: 0, trustThreads: 0, showTrustPosts: 0, showTrustThreads: 0 }
+
+  // The show's own account: its DIDs, and any account either side has seen under its handles.
+  const showSet = new Set(show.dids ?? [])
+  const showHandles = new Set((show.handles ?? []).map((h) => String(h).toLowerCase()))
+  const seenHandle = (did, h) => { if (did && h && showHandles.has(String(h).toLowerCase().replace(/^@/, ''))) showSet.add(did) }
+  for (const [did, a] of Object.entries(authors)) seenHandle(did, a?.handle)
+  for (const m of members) seenHandle(m.did, m.handle)
+  for (const r of R.accounts) seenHandle(r.did, r.handle)
+  const isShow = (did) => !!did && showSet.has(did)
 
   // Handles only for accounts the digest itself lists; anyone else by DID.
   const handleOf = new Map()
@@ -199,11 +237,20 @@ export function compare({ digest: D, rank: R, optOut, top = 30, allowWindowMisma
     spearman: spearman(overlap.map((r) => [memberRank.get(r.did), r.trustRank])),
     membersInTrustList: memberOrder.filter((m) => trustOf.has(m.did)).length,
     spearmanAllListedMembers: spearman(memberOrder.filter((m) => trustOf.has(m.did)).map((m) => [memberRank.get(m.did), trustOf.get(m.did).trustRank])),
-    strongestNotMembers: topTrust.filter((r) => !memberRank.has(r.did)).slice(0, 10).map((r) => accountRow(r.did)),
-    // Least trust first: members trust does not list at all, then the lowest trust ranks.
+    // From the whole of trust's list, not only its top N: when the top N are all members,
+    // the outsiders are further down, and they are the point of the table.
+    notMembersListed: trustAccounts.filter((r) => !memberRank.has(r.did) && !isShow(r.did)).length,
+    strongestNotMembers: trustAccounts.filter((r) => !memberRank.has(r.did) && !isShow(r.did)).slice(0, OUTSIDERS).map((r) => accountRow(r.did)),
+    // The members trust ranks lowest: those trust does not list at all first (listed: false),
+    // then the lowest trust ranks.
+    membersNotInTrustList: memberOrder.filter((m) => !trustOf.has(m.did)).length,
     leastTrustedMembers: [...memberOrder]
-      .sort((x, y) => (trustRankOf(y) - trustRankOf(x)) || memberRank.get(y.did) - memberRank.get(x.did))
-      .slice(0, 10).map((m) => accountRow(m.did)),
+      .sort((x, y) => {
+        const a = trustRankOf(x), b = trustRankOf(y)
+        if (a !== b) return a === Infinity ? -1 : b === Infinity ? 1 : b - a
+        return memberRank.get(y.did) - memberRank.get(x.did)
+      })
+      .slice(0, LEAST).map((m) => ({ ...accountRow(m.did), listed: trustOf.has(m.did) })),
     overlapAccounts: overlap.map((r) => accountRow(r.did)),
   }
 
@@ -226,15 +273,18 @@ export function compare({ digest: D, rank: R, optOut, top = 30, allowWindowMisma
   const storyById = new Map(stories.map((s) => [s.id, s]))
   for (const [u, id] of Object.entries(D.byPost ?? {})) if (!uriToStory.has(u) && storyById.has(id)) uriToStory.set(u, storyById.get(id))
 
+  // The show's own posts and threads rooted on them: what the digest sets aside as about the show.
+  const showPost = (uri) => isShow(authorOf(uri))
   const trustPosts = R.posts.filter((p) => {
     const ok = !blocked(p.uri) && !(p.thread_root !== '-' && blocked(p.thread_root))
-    if (!ok) withheld.trustPosts++
-    return ok
+    if (!ok) { withheld.trustPosts++; return false }
+    if (isShow(p.author) || showPost(p.uri) || (p.thread_root !== '-' && showPost(p.thread_root))) { withheld.showTrustPosts++; return false }
+    return true
   }).map((p, i) => ({ ...p, pos: i + 1 }))
   const trustThreads = R.threads.filter((t) => {
-    const ok = !blocked(t.root)
-    if (!ok) withheld.trustThreads++
-    return ok
+    if (blocked(t.root)) { withheld.trustThreads++; return false }
+    if (isShow(t.author) || showPost(t.root)) { withheld.showTrustThreads++; return false }
+    return true
   }).map((t, i) => ({ ...t, pos: i + 1 }))
   const postByUri = new Map()
   for (const p of trustPosts) if (!postByUri.has(p.uri)) postByUri.set(p.uri, p)
@@ -292,7 +342,8 @@ export function compare({ digest: D, rank: R, optOut, top = 30, allowWindowMisma
   const concentration = (dids) => {
     const f = dids.map(featuredBefore)
     const known = f.filter((x) => x != null)
-    return { ...topAuthorShare(dids), featured: known.filter(Boolean).length, featuredKnown: known.length, featuredShare: share(known.filter(Boolean).length, known.length), featuredUnknown: f.length - known.length }
+    const base = topAuthorShare(dids)
+    return { ...base, repeated: base.repeated.map(([did, items]) => ({ did, label: who(did), items })), featured: known.filter(Boolean).length, featuredKnown: known.length, featuredShare: share(known.filter(Boolean).length, known.length), featuredUnknown: f.length - known.length }
   }
   const conc = {
     scraper: concentration(usable.slice(0, top).map(leadAuthor)),
@@ -314,6 +365,7 @@ export function compare({ digest: D, rank: R, optOut, top = 30, allowWindowMisma
       configHash: meta.configHash, counts: meta.counts, followers: meta.followers ?? null, warnings: meta.warnings ?? [],
     },
     withheld,
+    show: { dids: [...showSet].sort(), handles: [...showHandles].sort() },
     accounts,
     stories: { scraperTop: storyRows.slice(0, top), trustThreads: threadRows.slice(0, top), trustPosts: postRows.slice(0, top), overlapAt },
     onlyScraper,
@@ -331,7 +383,7 @@ export function renderMarkdown(j) {
   const a = j.accounts
   L.push(`# The current approach and EigenTrust, side by side: ${j.digest.label}`)
   L.push('')
-  L.push('> **Private working data.** Rankings of who attends to whom, derived from public records. It lives under `/data/` (gitignored) and is never committed, quoted or posted. It holds addresses, handles and counts, and no post text. Opted-out accounts, and posts the digest marks redacted, about the show or consent-marked, are left out of both sides and only counted.')
+  L.push('> **Private working data.** Rankings of who attends to whom, derived from public records. It lives under `/data/` (gitignored) and is never committed, quoted or posted. It holds addresses, handles and counts, and no post text. Opted-out accounts, and posts the digest marks redacted, about the show or consent-marked, are left out of both sides and only counted, and so are the show\'s own posts and the threads rooted on them.')
   L.push('')
   L.push(`Window: the digest ${j.windows.digest.start} to ${j.windows.digest.end}; trust ${j.windows.trust.start} to ${j.windows.trust.end}${j.windows.mismatchAllowed ? ` (**they differ by ${j.windows.offByHours} hours; allowed by --allow-window-mismatch**)` : ''}. Top ${j.top} on each side.`)
   L.push('')
@@ -349,12 +401,14 @@ export function renderMarkdown(j) {
     L.push('')
     L.push('| account | trust rank | member rank | fetched | seed |')
     L.push('|---|---:|---:|---|---|')
-    for (const r of rows) L.push(`| ${esc(r.label)} | ${n(r.trustRank)} | ${n(r.memberRank)} | ${r.fetched == null ? '-' : r.fetched ? 'yes' : 'no'} | ${n(r.seed)} |`)
+    for (const r of rows) L.push(`| ${esc(r.label)} | ${r.trustRank ?? (r.listed === false ? 'not listed' : '-')} | ${n(r.memberRank)} | ${r.fetched == null ? '-' : r.fetched ? 'yes' : 'no'} | ${n(r.seed)} |`)
     if (!rows.length) L.push('| (none) | | | | |')
     L.push('')
   }
-  acctTable(a.strongestNotMembers, 'The strongest trust accounts that are not members')
-  acctTable(a.leastTrustedMembers, `The members with the least trust (no trust rank: below trust's ${a.trustListed} listed accounts)`)
+  acctTable(a.strongestNotMembers, `The strongest trust accounts that are not members (the first ${a.strongestNotMembers.length} of ${a.notMembersListed} in trust's whole list of ${a.trustListed}, the show's own account left out)`)
+  acctTable(a.leastTrustedMembers, a.membersNotInTrustList
+    ? `The members trust ranks lowest (${a.membersNotInTrustList} of ${a.members} members are not in trust's ${a.trustListed} listed accounts: they come first, marked "not listed"; then the lowest trust ranks)`
+    : `The members trust ranks lowest (every member is in trust's ${a.trustListed} listed accounts: these have its lowest ranks)`)
   L.push('## 2. Stories')
   L.push('')
   for (const o of j.stories.overlapAt) {
@@ -393,12 +447,18 @@ export function renderMarkdown(j) {
   L.push(`- ${cl(c.scraper, `The digest's top ${j.top} stories (by lead author)`)}`)
   L.push(`- ${cl(c.trust, `Trust's top ${j.top} threads (by root author)`)}`)
   L.push('')
+  L.push(`Authors holding ${REPEAT_AUTHOR_MIN} or more of a side's top ${j.top} (a reading aid; neither ranking is changed by it):`)
+  L.push('')
+  const rep = (x) => (x.repeated.length ? x.repeated.map((r) => `${esc(r.label)} ${r.items}`).join(', ') : '(none)')
+  L.push(`- The digest: ${rep(c.scraper)}`)
+  L.push(`- Trust: ${rep(c.trust)}`)
+  L.push('')
   L.push('## 5. The two runs')
   L.push('')
   const w = j.withheld
   L.push(`- Digest: ${j.digest.file}; window ${j.digest.label} (${n(j.digest.source)}); generated ${n(j.digest.generatedAt)}; ${j.digest.members} members, ${j.digest.seeds} seeds, ${n(j.digest.windowPosts)} posts, ${j.digest.stories} stories in digest.json; ${j.digest.membership}.`)
   L.push(`- Trust: ${j.trust.dir}; months ${j.trust.months.join(', ')}; likes ${j.trust.likes ? 'on' : 'off'}; ${j.trust.seeds} seeds; unfetched share ${pct(j.trust.unfetchedShareMean)}; ${n(j.trust.counts?.postsScored)} posts and ${n(j.trust.counts?.threadsScored)} threads scored from ${n(j.trust.counts?.actionsCounted)} actions; config ${j.trust.configHash}.${j.trust.warnings.length ? ` Warnings: ${j.trust.warnings.join('; ')}.` : ''}`)
-  L.push(`- Withheld for consent, counted only: ${w.accounts} accounts, ${w.digestStories} digest stories, ${w.trustPosts} trust posts, ${w.trustThreads} trust threads.`)
+  L.push(`- Withheld, counted only: for consent, ${w.accounts} accounts, ${w.digestStories} digest stories (with those about the show), ${w.trustPosts} trust posts, ${w.trustThreads} trust threads; the show's own posts and threads rooted on them, ${w.showTrustPosts} trust posts and ${w.showTrustThreads} trust threads.`)
   L.push('')
   return L.join('\n')
 }

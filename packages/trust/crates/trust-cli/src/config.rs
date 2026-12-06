@@ -1,5 +1,6 @@
 //! `packages/trust/config/trust.json`. `$comment` fields are ignored.
 
+use crate::ids::AccountList;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -66,11 +67,14 @@ pub struct Rank {
     pub top: usize,
     pub per_month: usize,
     pub accounts: usize,
+    /// At most this many threads by one root author in `threads.tsv`; 0 is no cap.
+    #[serde(default)]
+    pub max_per_author: usize,
 }
 
 impl Default for Rank {
     fn default() -> Self {
-        Rank { top: 1000, per_month: 300, accounts: 1000 }
+        Rank { top: 1000, per_month: 300, accounts: 1000, max_per_author: 0 }
     }
 }
 
@@ -92,6 +96,20 @@ pub struct OptOut {
     pub path: String,
 }
 
+/// Where the show's own account is named, as the scraper reads it: the repo's
+/// `show.config.json` (`bluesky.did`), the scraper's `config/show.json` (`handles`: DIDs and
+/// handles) and its `config/cluster.json` (`showAccount.did`, an override). Each is optional.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Show {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub handles_path: Option<String>,
+    #[serde(default)]
+    pub cluster_path: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
@@ -106,6 +124,8 @@ pub struct Config {
     #[serde(default)]
     pub crawl: Crawl,
     pub opt_out: OptOut,
+    #[serde(default)]
+    pub show: Show,
     /// FNV-1a 64 of the config file's bytes: part of every trust vector's freshness key.
     #[serde(skip)]
     pub hash: u64,
@@ -131,6 +151,39 @@ impl Config {
 
     pub fn opt_out_path(&self) -> PathBuf {
         self.dir.join(&self.opt_out.path)
+    }
+
+    /// The show's own account(s): DIDs, and handles matched where a fetched repo names one.
+    /// A configured file that cannot be read is an error, as the opt-out list's is.
+    pub fn show_accounts(&self) -> Result<AccountList> {
+        let mut l = AccountList::default();
+        let read = |rel: &str| -> Result<serde_json::Value> {
+            let p = self.dir.join(rel);
+            let text = std::fs::read_to_string(&p).with_context(|| format!("show: reading {}", p.display()))?;
+            serde_json::from_str(&text).with_context(|| format!("show: parsing {}", p.display()))
+        };
+        if let Some(p) = &self.show.path {
+            let v = read(p)?;
+            if let Some(d) = v.pointer("/bluesky/did").and_then(|x| x.as_str()) {
+                l.add(d);
+            }
+            if let Some(h) = v.pointer("/bluesky/handle").and_then(|x| x.as_str()) {
+                l.add(h);
+            }
+        }
+        if let Some(p) = &self.show.handles_path {
+            for h in read(p)?.get("handles").and_then(|x| x.as_array()).into_iter().flatten() {
+                if let Some(h) = h.as_str() {
+                    l.add(h);
+                }
+            }
+        }
+        if let Some(p) = &self.show.cluster_path
+            && let Some(d) = read(p)?.pointer("/showAccount/did").and_then(|x| x.as_str())
+        {
+            l.add(d);
+        }
+        Ok(l)
     }
 
     fn validate(&self) -> Result<()> {
@@ -186,6 +239,13 @@ mod tests {
         assert!(c.opt_out_path().exists());
         assert_eq!(c.rank.per_month, 300);
         assert_ne!(c.hash, 0);
+        assert_eq!(c.rank.max_per_author, 0, "the author cap is off by default");
+        let show = c.show_accounts().unwrap();
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(c.dir.join("../../../show.config.json")).unwrap()).unwrap();
+        let did = root["bluesky"]["did"].as_str().unwrap().to_string();
+        assert!(show.dids.contains(&did), "the show's DID from show.config.json: {show:?}");
+        assert!(show.handles.contains(&"latecluster.simcluster.tv".to_string()), "{show:?}");
     }
 
     #[test]

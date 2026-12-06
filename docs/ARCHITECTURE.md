@@ -284,7 +284,7 @@ episode. `<seg>` is a segment id.
 | `npm run trust -- solve --dir data/trust/<label> --seeds <list> [--month 2026-03 \| --all-months] [--per-seed]` | monthly local-trust matrices from the log, solved from the seeds; writes `trust/<month>.bin`, `.tsv` and `.per-seed.tsv`; prints the unfetched share |
 | `npm run trust -- frontier --dir data/trust/<label> --seeds <list> [--top 200]` | the highest-trust accounts not yet fetched, one DID per line, for the next `fetch` |
 | `npm run trust -- crawl --dir data/trust/<label> --seeds <list> [--max-repos 200] [--max-rounds 8] [--since <date>\|<n>d]` | fetch the seeds, then solve and fetch the frontier round after round, until the unfetched share is under `frontier.stopShare`, the budget is spent, the rounds run out or nothing is left; one line per round; fetch's politeness throughout |
-| `npm run trust -- rank --dir data/trust/<label> --seeds <list> (--month 2026-03 \| --since <date> --until <date> \| --all-months) [--top 1000] [--per-month 300] [--followers <tsv>]` | posts and threads acted on in the window, scored by the trust of who replied, quoted, reposted or liked (each account once, at its strongest action, never the author), each action at its own month's trust; solves a month whose vector is stale; writes `rank/<label>/` (`posts.tsv`, `threads.tsv`, `accounts.tsv`, `hydrate.txt`, `rank.json`), no post text |
+| `npm run trust -- rank --dir data/trust/<label> --seeds <list> (--month 2026-03 \| --since <date> --until <date> \| --all-months) [--top 1000] [--per-month 300] [--max-per-author 0] [--followers <tsv>]` | posts and threads acted on in the window, scored by the trust of who replied, quoted, reposted or liked (each account once, at its strongest action, never the author, never the show's own account), each action at its own month's trust; the show's posts and threads rooted on them left out and counted; at most `--max-per-author` threads per root author when set; solves a month whose vector is stale; writes `rank/<label>/` (`posts.tsv`, `threads.tsv`, `accounts.tsv`, `hydrate.txt`, `rank.json`), no post text |
 | `npm run trust:compare -- --digest <scrape folder> --rank data/trust/<label>/rank/<label> [--top 30] [--out <dir>]` | the scraper's digest and `trust rank` for the same window, side by side: accounts, stories, what each alone found, concentration; `compare.json` and `compare.md` under `data/` (private, never committed, no post text); refuses windows more than a day apart (Node builtins only) |
 | `node packages/trust/bin/seeds.mjs --from <scrape folder> [--out <file>]` | the seeds' DIDs, one per line, from the scraper's `membership.json` or `digest.json`, the opt-out list applied |
 | `npm run bot -- announce <ep> [--live]` | compose the announcement post; dry run unless `--live` |
@@ -375,7 +375,9 @@ and no credentials by default. `packages/scraper/README.md` has the detail.
   that travels with it into the skeletons, lanes and `digest.md` and refuses nothing. A story is
   left out whole only for consent: an excluded account's thread, or a redacted lead post.
 - **Output** in `data/weeks/<week>/` (gitignored) or `--out`: `posts.jsonl`; `digest.json`
-  (ranked stories, sections, members, authors, the ledger it read, coverage); `digest.md` for a
+  (ranked stories, sections, members, authors, the ledger it read, coverage); `membership.json`
+  (the seeds and the members with their membership scores, as `--membership-only` writes it
+  alone); `digest.md` for a
   writer with ten minutes; `coverage.md` for the scope review (worries against thresholds,
   how members qualified, concentration, new and gone, the cluster against the roster, the feed
   and the community's own checker, suggested seeds); `skeletons/`, a card skeleton per story
@@ -425,8 +427,8 @@ through the seeds' eyes, and sets that beside what the scraper found for the sam
   its tests are `cargo test` and are not part of `npm test` or `npm run verify`, which stay
   install-free. `npm run trust -- …` runs it with `cargo run --release`. Its build folder
   (`packages/trust/target/`) is gitignored; `Cargo.lock` is committed.
-- **Seeds come from the scraper**: `--seeds` takes `membership.json` from
-  `npm run scrape -- --membership-only`, or any list of DIDs; `packages/trust/bin/seeds.mjs`
+- **Seeds come from the scraper**: `--seeds` takes the `membership.json` that every scrape writes
+  (`npm run scrape -- --membership-only` writes it alone), or any list of DIDs; `packages/trust/bin/seeds.mjs`
   writes them from a full scrape's folder. A `digest.json` is refused as a list (its `members`
   is the whole cluster). Nothing here chooses seeds.
 - **The event log** in `data/trust/<label>/` (gitignored): accounts and post ids interned to
@@ -454,12 +456,22 @@ through the seeds' eyes, and sets that beside what the scraper found for the sam
   action's weight, each account once at its strongest action and never the post's author;
   threads sum the same way. A month's vector is reused only while its `.key` (the config, the
   log's table lengths, the seeds, the exclusions) still matches. An excluded account is neither
-  an actor nor an author anywhere in the output. Same log, same bytes. Hydrating the posts it
+  an actor nor an author anywhere in the output. The show's own account (config `show`: the
+  root `show.config.json` and the scraper's `show.json` and `cluster.json`, as the scraper reads
+  them) is set aside the same way, to match the digest, which moves posts about the show to the
+  reviewers: its posts and every thread rooted on one are left out, it never counts as an actor,
+  and `rank.json` counts what was left out. Solving is unchanged: the show is not a seed, its
+  follows are. `rank.maxPerAuthor` / `--max-per-author` (0, off, by default) caps the threads one
+  root author may hold in `threads.tsv`. Same log, same bytes. Hydrating the posts it
   lists (`hydrate.txt`) from the AppView is the next step and is not built.
 - **The comparison** (`npm run trust:compare`, Node builtins only, in `npm test`): the digest
   against the trust ranking for one window, refused when the windows differ by more than a day.
   It applies the scraper's own `Consent` and opt-out list, drops what the digest marks redacted,
-  about the show or consent-marked, never prints post text, and writes under `data/` only.
+  about the show or consent-marked, and on the trust side the show's own posts and threads
+  rooted on them (counted apart), never prints post text, and writes under `data/` only. It lists
+  the strongest trust accounts that are not members from trust's whole list, and the members
+  trust ranks lowest (unlisted members first, marked); its concentration section names every
+  author holding three or more of a side's top N, as a reading aid that changes no ranking.
 
 ## The bot: `packages/bot`
 

@@ -8,7 +8,7 @@
 import { parseArgs } from 'node:util'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve, relative, isAbsolute } from 'node:path'
-import { compare, loadDigest, loadRank, loadOptOut, CompareError, REPO, OPTOUT } from '../lib/compare.mjs'
+import { compare, loadDigest, loadRank, loadOptOut, loadShow, CompareError, REPO, OPTOUT } from '../lib/compare.mjs'
 
 const USAGE = `usage: npm run trust:compare -- --digest <scrape folder or digest.json> --rank <trust rank folder>
          [--top 30] [--out <dir>] [--optout <optout.json>] [--allow-window-mismatch]
@@ -34,7 +34,7 @@ if (!args.digest || !args.rank || !Number.isInteger(top) || top < 1) {
 try {
   const digest = loadDigest(resolve(args.digest))
   const rank = loadRank(resolve(args.rank))
-  const { json, md } = compare({ digest, rank, optOut: loadOptOut(args.optout ? resolve(args.optout) : OPTOUT), top, allowWindowMismatch: !!args['allow-window-mismatch'] })
+  const { json, md } = compare({ digest, rank, optOut: loadOptOut(args.optout ? resolve(args.optout) : OPTOUT), show: loadShow(), top, allowWindowMismatch: !!args['allow-window-mismatch'] })
   const out = resolve(args.out ?? join(REPO, 'data', 'compare', `${digest.digest.window.label}__${rank.meta.label}`))
   const rel = relative(REPO, out)
   if (!rel.startsWith('..') && !isAbsolute(rel) && !rel.startsWith('data')) {

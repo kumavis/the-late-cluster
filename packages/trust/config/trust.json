@@ -46,10 +46,11 @@
     "lookbackDays": 455
   },
   "rank": {
-    "$comment": "trust rank: a post's score is the sum, over the distinct accounts that replied to, quoted, reposted or liked it in the window, of that account's trust in the month of the action times the action's weight (weights.reply, quote, repost, like; no decay inside the window), each account counted once per post at its strongest action and never the post's own author. top: posts and threads written for one window. perMonth: posts and threads kept per month with --all-months. accounts: rows in the window's accounts.tsv. Follower counts are not in the log (they come from the AppView), so a size-adjusted ranking needs --followers.",
+    "$comment": "trust rank: a post's score is the sum, over the distinct accounts that replied to, quoted, reposted or liked it in the window, of that account's trust in the month of the action times the action's weight (weights.reply, quote, repost, like; no decay inside the window), each account counted once per post at its strongest action and never the post's own author. top: posts and threads written for one window. perMonth: posts and threads kept per month with --all-months. accounts: rows in the window's accounts.tsv. maxPerAuthor: at most this many threads by one root author in threads.tsv (later ones are skipped and counted in rank.json); 0 is no cap, and the default. Follower counts are not in the log (they come from the AppView), so a size-adjusted ranking needs --followers.",
     "top": 1000,
     "perMonth": 300,
-    "accounts": 1000
+    "accounts": 1000,
+    "maxPerAuthor": 0
   },
   "crawl": {
     "$comment": "trust crawl: fetch the seeds, solve, fetch the frontier, and repeat until the unfetched share is under frontier.stopShare. maxRepos: the budget of repos attempted over the whole crawl (each round's fetch keeps fetch's politeness). maxRounds: fetch-and-solve rounds at most.",
@@ -59,5 +60,11 @@
   "optOut": {
     "$comment": "The scraper's opt-out list, always applied: an account on it is never fetched or extracted, and is removed as a row and a column before anything is solved. DIDs match directly; a handle matches an account whose DID document named it when it was fetched.",
     "path": "../../scraper/config/optout.json"
+  },
+  "show": {
+    "$comment": "The show's own account, as the scraper names it: show.config.json's bluesky.did and handle, the scraper's show.json handles (DIDs, or handles matched where a fetched repo's DID document named one) and its cluster.json showAccount.did (an override). trust rank leaves out the show's posts and every thread rooted on one, and never counts the show as an actor (the digest sets posts about the show aside for the reviewers). Solve is unchanged: the show is not a seed, its follows are.",
+    "path": "../../../show.config.json",
+    "handlesPath": "../../scraper/config/show.json",
+    "clusterPath": "../../scraper/config/cluster.json"
   }
 }

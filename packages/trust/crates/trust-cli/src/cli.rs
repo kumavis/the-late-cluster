@@ -24,7 +24,7 @@ trust: rank accounts by EigenTrust from the show's seed accounts (packages/trust
   trust crawl    --dir data/trust/<label> --seeds <file> [--max-repos 200] [--max-rounds 8] [--since <date>]
                  [--top 200] [--month 2026-03] [--max-bytes <n>]
   trust rank     --dir data/trust/<label> --seeds <file> (--month 2026-03 | --since <date> --until <date> | --all-months)
-                 [--top 1000] [--per-month 300] [--accounts 1000] [--followers <tsv>] [--label <name>]
+                 [--top 1000] [--per-month 300] [--accounts 1000] [--max-per-author 0] [--followers <tsv>] [--label <name>]
 
   every command: [--exclude <file>]... [--config <trust.json>]
   lists (--dids, --seeds, --exclude): a text file of DIDs, a JSON list, the scraper's
@@ -232,8 +232,10 @@ fn cmd_crawl(raw: &[String]) -> Result<i32> {
 }
 
 fn cmd_rank(raw: &[String]) -> Result<i32> {
-    let a =
-        Args::parse(raw, &["dir", "seeds", "month", "since", "until", "all-months", "top", "per-month", "accounts", "followers", "label"])?;
+    let a = Args::parse(
+        raw,
+        &["dir", "seeds", "month", "since", "until", "all-months", "top", "per-month", "accounts", "max-per-author", "followers", "label"],
+    )?;
     let cfg = load_config(&a)?;
     let log = Log::open_existing(&label_dir(&a, "dir")?)?;
     let date = |k: &str| -> Result<Option<i64>> {
@@ -259,6 +261,8 @@ fn cmd_rank(raw: &[String]) -> Result<i32> {
         top: a.num("top")?.unwrap_or(cfg.rank.top),
         per_month: a.num("per-month")?.unwrap_or(cfg.rank.per_month),
         accounts: a.num("accounts")?.unwrap_or(cfg.rank.accounts),
+        max_per_author: a.num("max-per-author")?.unwrap_or(cfg.rank.max_per_author),
+        show: cfg.show_accounts()?,
         followers,
         label: a.one("label").map(String::from),
     };

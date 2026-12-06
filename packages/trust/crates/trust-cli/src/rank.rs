@@ -13,6 +13,11 @@
 //!
 //! Exclusions: an excluded account is never an actor, its posts never appear, and a post in a
 //! thread whose root it wrote is dropped too (the scraper leaves such a story out whole).
+//!
+//! The show's own account (config `show`) is treated the same way here, and counted apart: its
+//! posts and every post in a thread rooted on one are left out, and it never counts as an
+//! actor. The digest sets posts about the show aside for the reviewers; this is the trust
+//! side's match. Trust itself is unchanged: the show is not a seed, its follows are.
 
 use crate::config::Config;
 use crate::ids::AccountList;
@@ -45,6 +50,10 @@ pub struct RankArgs {
     pub top: usize,
     pub per_month: usize,
     pub accounts: usize,
+    /// At most this many threads by one root author in `threads.tsv`; 0 is no cap.
+    pub max_per_author: usize,
+    /// The show's own account(s): DIDs, and handles matched against fetched repos.
+    pub show: AccountList,
     /// did -> followers, from `--followers`.
     pub followers: Option<BTreeMap<String, u64>>,
     pub label: Option<String>,
@@ -163,6 +172,33 @@ pub struct Counts {
     pub excluded_author: u64,
     pub excluded_thread: u64,
     pub likes_ignored: u64,
+    pub show_actor: u64,
+    pub show_author: u64,
+    pub show_thread: u64,
+    /// Distinct posts left out because the show wrote them or their thread's root.
+    pub show_posts: u64,
+}
+
+/// What may be scored on a subject, decided once per subject.
+#[derive(Clone, Copy, PartialEq)]
+enum Subject {
+    Ok,
+    ExcludedAuthor,
+    ExcludedThread,
+    ShowAuthor,
+    ShowThread,
+}
+
+/// The show's own account(s), by DID: the DIDs given, and any fetched repo whose DID document
+/// named one of the handles.
+pub fn show_dids(log: &Log, show: &AccountList) -> HashSet<String> {
+    let mut s: HashSet<String> = show.dids.iter().cloned().collect();
+    for r in log.repos.values() {
+        if !r.handle.is_empty() && show.handles.contains(&r.handle.to_lowercase()) {
+            s.insert(r.did.clone());
+        }
+    }
+    s
 }
 
 /// One counted action: (subject, actor, contribution, kind bit, time).
@@ -176,13 +212,14 @@ pub fn score_window(
     pop: &Population,
     trust: &BTreeMap<Month, Vec<f64>>,
     idx: &PostIndex,
+    show: &HashSet<String>,
     since: i64,
     until: i64,
     counts: &mut Counts,
 ) -> Result<(Vec<PostRow>, Vec<ThreadRow>)> {
     let mut acts: Vec<Act> = vec![];
-    // Excluded-author decisions per subject, so each is made once.
-    let mut subject_ok: HashMap<u32, bool> = HashMap::new();
+    // Author and thread decisions per subject, so each is made once.
+    let mut subject_ok: HashMap<u32, Subject> = HashMap::new();
     let mut m = Month::of(since);
     while m.start() < until {
         let t = trust.get(&m).with_context(|| format!("no trust vector for {m}"))?;
@@ -212,19 +249,37 @@ pub fn score_window(
                 counts.excluded_actor += 1;
                 continue;
             }
-            let ok = *subject_ok.entry(e.subject).or_insert_with(|| {
+            let mut first = false;
+            let verdict = *subject_ok.entry(e.subject).or_insert_with(|| {
+                first = true;
+                let root_author = idx.root_of.get(uri).and_then(|r| author_of(r)).filter(|ra| *ra != author);
                 if pop.is_excluded_did(log, author) {
-                    return false;
-                }
-                let root_author = idx.root_of.get(uri).and_then(|r| author_of(r));
-                !root_author.is_some_and(|ra| ra != author && pop.is_excluded_did(log, ra))
-            });
-            if !ok {
-                if pop.is_excluded_did(log, author) {
-                    counts.excluded_author += 1;
+                    Subject::ExcludedAuthor
+                } else if root_author.is_some_and(|ra| pop.is_excluded_did(log, ra)) {
+                    Subject::ExcludedThread
+                } else if show.contains(author) {
+                    Subject::ShowAuthor
+                } else if root_author.is_some_and(|ra| show.contains(ra)) {
+                    Subject::ShowThread
                 } else {
-                    counts.excluded_thread += 1;
+                    Subject::Ok
                 }
+            });
+            match verdict {
+                Subject::Ok => {}
+                Subject::ExcludedAuthor => counts.excluded_author += 1,
+                Subject::ExcludedThread => counts.excluded_thread += 1,
+                Subject::ShowAuthor => counts.show_author += 1,
+                Subject::ShowThread => counts.show_thread += 1,
+            }
+            if first && matches!(verdict, Subject::ShowAuthor | Subject::ShowThread) {
+                counts.show_posts += 1;
+            }
+            if verdict != Subject::Ok {
+                continue;
+            }
+            if show.contains(pop.dids[e.src as usize].as_str()) {
+                counts.show_actor += 1;
                 continue;
             }
             counts.counted += 1;
@@ -322,6 +377,22 @@ pub fn score_window(
     rows.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.uri.cmp(&b.uri)));
     trows.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.root.cmp(&b.root)));
     Ok((rows, trows))
+}
+
+/// Keep at most `cap` threads per root author, best first (the list is already ranked); 0 keeps
+/// everything. Returns how many were skipped.
+pub fn cap_per_author(threads: &mut Vec<ThreadRow>, cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let before = threads.len();
+    let mut held: HashMap<String, usize> = HashMap::new();
+    threads.retain(|t| {
+        let n = held.entry(t.author.clone()).or_default();
+        *n += 1;
+        *n <= cap
+    });
+    before - threads.len()
 }
 
 /// Trust vectors by month, and per month whether it was solved in this run (else reused).
@@ -450,13 +521,14 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
     }
     let (trust, how) = trust_for(cfg, log, &pop, &months)?;
     let idx = index_posts(log)?;
+    let show = show_dids(log, &args.show);
     let mut counts = Counts::default();
 
     let (mut posts, mut threads) = match args.window {
         Window::AllMonths => {
             let (mut p, mut t) = (vec![], vec![]);
             for &m in &months {
-                let (mut pm, mut tm) = score_window(cfg, log, &pop, &trust, &idx, m.start(), m.end(), &mut counts)?;
+                let (mut pm, mut tm) = score_window(cfg, log, &pop, &trust, &idx, &show, m.start(), m.end(), &mut counts)?;
                 pm.truncate(args.per_month);
                 tm.truncate(args.per_month);
                 for r in &mut pm {
@@ -472,10 +544,11 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
             t.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.month.cmp(&b.month)).then_with(|| a.root.cmp(&b.root)));
             (p, t)
         }
-        _ => score_window(cfg, log, &pop, &trust, &idx, since, until, &mut counts)?,
+        _ => score_window(cfg, log, &pop, &trust, &idx, &show, since, until, &mut counts)?,
     };
     let scored_posts = posts.len();
     let scored_threads = threads.len();
+    let over_cap = cap_per_author(&mut threads, args.max_per_author);
     if !matches!(args.window, Window::AllMonths) {
         posts.truncate(args.top);
         threads.truncate(args.top);
@@ -598,6 +671,8 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
             "formula": "adjusted = score / ln(10 + author followers); trust is unchanged",
         })
     });
+    let mut show_list: Vec<&String> = show.iter().collect();
+    show_list.sort();
     let meta = json!({
         "format": "late-cluster-trust-rank/1",
         "label": label,
@@ -617,7 +692,8 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
         "excludedAccounts": pop.excluded.iter().filter(|x| **x).count(),
         "unfetchedShare": unfetched,
         "unfetchedShareMean": mean_unfetched,
-        "limits": { "top": args.top, "perMonth": args.per_month, "accounts": args.accounts },
+        "limits": { "top": args.top, "perMonth": args.per_month, "accounts": args.accounts, "maxPerAuthor": args.max_per_author },
+        "show": { "dids": show_list, "handles": args.show.handles },
         "counts": {
             "actionsInWindow": counts.actions,
             "actionsCounted": counts.counted,
@@ -629,7 +705,12 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
             "postsScored": scored_posts,
             "postsWritten": posts.len(),
             "postsTextKnown": posts.iter().filter(|r| r.text_known).count(),
+            "showActorActions": counts.show_actor,
+            "showAuthorActions": counts.show_author,
+            "showThreadActions": counts.show_thread,
+            "showPostsLeftOut": counts.show_posts,
             "threadsScored": scored_threads,
+            "threadsOverAuthorCap": over_cap,
             "threadsWritten": threads.len(),
             "accountsWritten": top_accounts.len(),
             "hydrate": hydrate.len(),

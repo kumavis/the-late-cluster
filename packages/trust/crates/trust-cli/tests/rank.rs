@@ -106,6 +106,28 @@ impl World {
     }
 }
 
+/// The committed config, changed by `edit`, written into the world's folder with its paths
+/// made absolute (they are relative to the config file's folder).
+fn config_with(w: &World, name: &str, edit: impl FnOnce(&mut serde_json::Value)) -> String {
+    let committed = trust_cli::config::default_path();
+    let base = committed.parent().unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&committed).unwrap()).unwrap();
+    v["optOut"]["path"] = base.join(v["optOut"]["path"].as_str().unwrap()).to_str().unwrap().into();
+    for k in ["path", "handlesPath", "clusterPath"] {
+        if let Some(p) = v["show"][k].as_str() {
+            v["show"][k] = base.join(p).to_str().unwrap().into();
+        }
+    }
+    edit(&mut v);
+    let cfg = w.dir.join(name);
+    std::fs::write(&cfg, v.to_string()).unwrap();
+    cfg.to_str().unwrap().into()
+}
+
+fn meta(dir: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(dir.join("rank.json")).unwrap()).unwrap()
+}
+
 fn extract(dir: &Path, log: &Path, r: &Repo) {
     let car = r.write(dir);
     let (code, out, err) =
@@ -273,15 +295,10 @@ fn output_is_byte_identical_and_stale_vectors_are_solved_again() {
 #[test]
 fn likes_off_removes_like_actions_and_like_edges() {
     let w = World::new("rank-likes");
-    let committed = trust_cli::config::default_path();
-    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&committed).unwrap()).unwrap();
-    v["likes"]["enabled"] = false.into();
-    v["optOut"]["path"] = committed.parent().unwrap().join("../../scraper/config/optout.json").to_str().unwrap().into();
-    let cfg = w.dir.join("trust.json");
-    std::fs::write(&cfg, v.to_string()).unwrap();
+    let cfg = config_with(&w, "trust.json", |v| v["likes"]["enabled"] = false.into());
     w.rank(&[RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--label", "on"]);
     let on = tsv(&w.log.join("rank/on/posts.tsv"));
-    w.rank(&[RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--label", "off", "--config", cfg.to_str().unwrap()]);
+    w.rank(&[RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--label", "off", "--config", &cfg]);
     let (feb, mar) = (w.t("2026-02"), w.t("2026-03"));
     let off = tsv(&w.log.join("rank/off/posts.tsv"));
     assert!(find(&on, "uri", &uri(U, "u1")).is_some());
@@ -319,6 +336,99 @@ fn followers_add_a_size_adjusted_rank_and_all_months_keeps_the_best_per_month() 
     assert_eq!(months.len(), sorted.len(), "at most one post per month: {months:?}");
     assert!(months.contains(&"2026-02") && months.contains(&"2026-03"), "{months:?}");
     assert_eq!(find(&posts, "month", "2026-02").unwrap()["uri"], uri(V, "v1"));
+}
+
+#[test]
+fn the_shows_own_posts_and_threads_are_left_out_and_it_never_counts_as_an_actor() {
+    let w = World::new("rank-show");
+    // The committed config names the show's real account, which this world does not hold.
+    let (_, _) = w.rank(&[RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--exclude", &w.ex_x, "--label", "none"]);
+    let m = meta(&w.log.join("rank/none"));
+    for k in ["showActorActions", "showAuthorActions", "showThreadActions", "showPostsLeftOut"] {
+        assert_eq!(m["counts"][k], 0, "{k}");
+    }
+    assert!(!m["show"]["dids"].as_array().unwrap().is_empty(), "the show's DID comes from show.config.json");
+    let before = w.t("2026-03");
+
+    // V is the show (by show.config.json's bluesky.did): its post v1 goes, and its quote of w1
+    // no longer counts.
+    let show_v = w.dir.join("show-v.json");
+    std::fs::write(&show_v, format!(r#"{{ "bluesky": {{ "did": "{V}" }} }}"#)).unwrap();
+    let cfg = config_with(&w, "trust-v.json", |v| {
+        v["show"] = serde_json::json!({ "path": show_v.to_str().unwrap() });
+    });
+    w.rank(&[RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--exclude", &w.ex_x, "--label", "v", "--config", &cfg]);
+    let mar = w.t("2026-03");
+    let dir = w.log.join("rank/v");
+    let posts = tsv(&dir.join("posts.tsv"));
+    close(&find(&posts, "uri", &uri(W, "w1")).unwrap()["score"], 2.0 * mar[S] + 3.0 * mar[U]);
+    assert_eq!(find(&posts, "uri", &uri(W, "w1")).unwrap()["quotes"], "0");
+    for f in ["posts.tsv", "threads.tsv", "hydrate.txt"] {
+        assert!(!std::fs::read_to_string(dir.join(f)).unwrap().contains(&uri(V, "v1")), "{f}");
+    }
+    let m = meta(&dir);
+    assert_eq!(m["counts"]["showActorActions"], 1, "V's quote of w1");
+    assert_eq!(m["counts"]["showAuthorActions"], 2, "S's repost and U's like of v1");
+    assert_eq!(m["counts"]["showThreadActions"], 0);
+    assert_eq!(m["counts"]["showPostsLeftOut"], 1);
+    assert_eq!(m["show"]["dids"], serde_json::json!([V]));
+
+    // W is the show (a DID among the scraper's show.json handles): w1 goes, and so does u1,
+    // U's reply in w1's thread.
+    let show_w = w.dir.join("show-w.json");
+    std::fs::write(&show_w, format!(r#"{{ "handles": ["{W}", "nobody.example"] }}"#)).unwrap();
+    let cfg = config_with(&w, "trust-w.json", |v| {
+        v["show"] = serde_json::json!({ "handlesPath": show_w.to_str().unwrap() });
+    });
+    w.rank(&[RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--exclude", &w.ex_x, "--label", "w", "--config", &cfg]);
+    let dir = w.log.join("rank/w");
+    let posts = tsv(&dir.join("posts.tsv"));
+    assert_eq!(posts.iter().map(|r| r["uri"].clone()).collect::<Vec<_>>(), vec![uri(V, "v1")]);
+    let threads = tsv(&dir.join("threads.tsv"));
+    assert!(threads.iter().all(|t| t["author"] != W), "no thread rooted on the show");
+    let m = meta(&dir);
+    assert_eq!(m["counts"]["showThreadActions"], 1, "S's like of u1");
+    assert_eq!(m["counts"]["showPostsLeftOut"], 2, "w1 and u1");
+    assert_eq!(m["show"]["handles"], serde_json::json!(["nobody.example"]));
+
+    // Trust is untouched: the show is still in the matrix, so the vectors are the same.
+    assert_eq!(w.t("2026-03"), before, "solve does not change for the show");
+}
+
+#[test]
+fn max_per_author_caps_one_authors_threads_and_is_off_by_default() {
+    let w = World::new("rank-cap");
+    // Y likes both of V's posts, so V roots two threads.
+    let y = "did:plc:yyyyyyyyyyyyyyyyyyyyyyyy";
+    let mut ry = Repo::new(y);
+    ry.add("app.bsky.feed.like", "l1", like(&uri(V, "v1"), "2026-03-13T00:00:00Z"));
+    ry.add("app.bsky.feed.like", "l2", like(&uri(V, "v2"), "2026-03-13T00:00:00Z"));
+    extract(&w.dir, &w.log, &ry);
+    let v_threads = |label: &str| tsv(&w.log.join(format!("rank/{label}/threads.tsv"))).iter().filter(|t| t["author"] == V).count();
+
+    w.rank(&[RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--label", "off"]);
+    assert_eq!(v_threads("off"), 2);
+    let m = meta(&w.log.join("rank/off"));
+    assert_eq!(m["counts"]["threadsOverAuthorCap"], 0);
+    assert_eq!(m["limits"]["maxPerAuthor"], 0);
+
+    w.rank(&[RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--label", "cap", "--max-per-author", "1"]);
+    assert_eq!(v_threads("cap"), 1);
+    let threads = tsv(&w.log.join("rank/cap/threads.tsv"));
+    let ranks: Vec<String> = threads.iter().map(|t| t["rank"].clone()).collect();
+    assert_eq!(ranks, (1..=threads.len()).map(|i| i.to_string()).collect::<Vec<_>>(), "ranks run on without a gap");
+    let off = tsv(&w.log.join("rank/off/threads.tsv"));
+    let best_v = off.iter().find(|t| t["author"] == V).unwrap();
+    assert!(find(&threads, "root", &best_v["root"]).is_some(), "the author's best thread is the one kept");
+    let m = meta(&w.log.join("rank/cap"));
+    assert_eq!(m["counts"]["threadsOverAuthorCap"], 1);
+    assert_eq!(m["counts"]["threadsScored"], off.len(), "scoring is unchanged; only the list is capped");
+    assert_eq!(tsv(&w.log.join("rank/cap/posts.tsv")).len(), tsv(&w.log.join("rank/off/posts.tsv")).len(), "posts.tsv is not capped");
+
+    // The same from the config.
+    let cfg = config_with(&w, "trust-cap.json", |v| v["rank"]["maxPerAuthor"] = 1.into());
+    w.rank(&[RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--label", "cfg", "--config", &cfg]);
+    assert_eq!(v_threads("cfg"), 1);
 }
 
 #[test]

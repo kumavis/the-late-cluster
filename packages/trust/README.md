@@ -56,8 +56,9 @@ preference), or a comma-separated list on the command line. So the scraper's
 `--seeds`.
 
 **Seeds.** The scraper decides who the seeds are; this package does not reimplement it.
-`npm run scrape -- --membership-only` writes `membership.json` (in `data/weeks/<week>/`, or
-`--out`), whose `seeds` are the bootstrap list plus whoever the show's account follows, minus
+Every `npm run scrape` writes `membership.json` beside its digest, and
+`npm run scrape -- --membership-only` writes it alone, quickly (in `data/weeks/<week>/`, or
+`--out`); its `seeds` are the bootstrap list plus whoever the show's account follows, minus
 opt-outs and self-labelled bots:
 
 ```sh
@@ -91,10 +92,12 @@ npm run scrape
 W=data/ranges/<label>                       # the folder it printed
 #    The seeds it used, one DID per line (the opt-out list applied again):
 node packages/trust/bin/seeds.mjs --from $W --out data/trust/ep4/seeds.txt
-#    (To start the crawl before the full scrape finishes: npm run scrape -- --membership-only
-#    --out $W writes $W/membership.json, whose `seeds` the same helper reads; `trust` also takes
-#    membership.json as --seeds directly. Never digest.json: its top-level `members` is the
-#    whole cluster, and `trust` refuses it.)
+#    The scrape also wrote $W/membership.json: the seeds and every member's membership score,
+#    which step 5 uses to order the members. (To start the crawl before the full scrape
+#    finishes: npm run scrape -- --membership-only --out $W writes it first; the full scrape
+#    then writes it again, for the same window, with exactly the digest's members. `trust`
+#    takes membership.json as --seeds directly. Never digest.json: its top-level `members` is
+#    the whole cluster, and `trust` refuses it.)
 
 # 2 and 3. Fetch the seeds, then solve, fetch the frontier, and again, until under 5% of the
 #    trust sits on unfetched accounts or the budget runs out. --since bounds what is kept:
@@ -124,12 +127,16 @@ window was scraped with.
 ends differ by more than a day, naming the `--since`/`--until` to rank with, unless
 `--allow-window-mismatch`. It writes:
 
-1. **Accounts**: the scraper's members (ranked by the membership score when `membership.json`
-   sits in the scrape folder, else in the digest's own order: seeds first, then the cluster's
-   score, which `digest.json` does not carry) against trust's top N: the overlap and its share,
-   Spearman's rho on the overlap (and over every member trust lists), the strongest trust
-   accounts that are not members, the members with the least trust, seeds marked `scraper`,
-   `trust` or both.
+1. **Accounts**: the scraper's members (ranked by the membership score from the
+   `membership.json` every scrape writes beside its digest; a scrape folder from before 6
+   December 2026 has none, and then the members are taken in the digest's own order, seeds
+   first, which is not the membership score, and the file says so) against trust's top N: the
+   overlap and its share, Spearman's rho on the overlap (and over every member trust lists);
+   the strongest trust accounts that are not members, the first 15 from trust's whole list
+   (not only its top N, which can be all members), with their trust rank and the show's own
+   account left out; the members trust ranks lowest, ten of them: members trust does not list
+   at all come first, marked "not listed", then the lowest trust ranks, and the heading says
+   how many are unlisted; seeds marked `scraper`, `trust` or both.
 2. **Stories**: for the digest's top N stories, the trust rank of the best thread and post that
    share an address with it (any post or context address in the story, a reply's root, the
    thread anchor, a trust post's thread root, and every post `skeletons/by-post.json` assigns to
@@ -137,8 +144,10 @@ ends differ by more than a day, naming the `--since`/`--until` to rank with, unl
    threads, the story holding them, or "not in the digest". Overlap at 10 and 30, both ways.
 3. **What each alone found**: the top items unique to each side, as addresses and counts.
 4. **Concentration**: the share of each side's top N from its ten most frequent authors (a
-   story by its lead post's author, a thread by its root's), and the share by authors the show
-   has featured before, where the digest's `authors` marks it.
+   story by its lead post's author, a thread by its root's), the share by authors the show
+   has featured before, where the digest's `authors` marks it, and every author holding three
+   or more of a side's top N, with the count: a diversity guard for the reader, which changes
+   neither ranking (`trust rank --max-per-author` is the one that does).
 5. How to read it, and both runs' metadata.
 
 Consent in the comparison: it never reads or prints post text (not even the digest's headlines).
@@ -146,7 +155,11 @@ The scraper's own `Consent` class and `config/optout.json` are applied to every 
 matched by DID and by every handle either side has seen; posts the digest marks `redacted`,
 about the show (`aboutShow`) or consent-marked (`consent`), and stories it leaves out
 (`outOfBounds`) or moves to the reviewers (`aboutShow`), are removed from both sides before the
-top N is taken, and only counted. Handles are printed for accounts the digest lists (its
+top N is taken, and only counted. On the trust side the show's own posts, and every post and
+thread rooted on one, are withheld too and counted apart: the show's account as the scraper
+resolves it (`showDids` in its `src/tagged.js`: `show.config.json`'s `bluesky.did`, or
+`config/cluster.json`'s `showAccount.did` when set, and any DID in `config/show.json`'s
+`handles`), plus any account either side has seen under one of the show's handles. Handles are printed for accounts the digest lists (its
 `authors` and `members`); any other account appears as its DID. The output goes under `/data/`
 (gitignored) by default and says in its first lines that it is private and never committed; an
 `--out` inside the repository but outside `data/` gets a warning.
@@ -219,7 +232,7 @@ crawl: stopped: the unfetched share is under 5.0%; 4 repos attempted, 0 failed a
 Exit 1 when any repo failed (it is not recorded, so a second `crawl` asks again); resuming a
 crawl on the same `--dir` skips everything settled.
 
-### `trust rank --dir <dir> --seeds <list> (--month 2026-03 | --since <date> --until <date> | --all-months) [--top 1000] [--per-month 300] [--accounts 1000] [--followers <tsv>] [--label <name>]`
+### `trust rank --dir <dir> --seeds <list> (--month 2026-03 | --since <date> --until <date> | --all-months) [--top 1000] [--per-month 300] [--accounts 1000] [--max-per-author 0] [--followers <tsv>] [--label <name>]`
 
 Ranks the posts acted on inside the window, and their threads, by the trust of who acted.
 
@@ -244,6 +257,23 @@ score(post) = Σ over distinct accounts u that replied to, quoted, reposted or l
   `solve`) remove an account as an actor and as an author: an excluded author's posts are never
   scored or listed, not even as an address, and nor is a post in a thread whose root an
   excluded account wrote (the scraper leaves such a story out whole).
+- **The show's own account** is set aside the same way, because the digest moves posts about
+  the show to the reviewers and the two sides should be ranking the same kind of thing: a post
+  the show wrote, and every post in a thread rooted on one, is left out, and the show never
+  counts as an actor. `rank.json` gives `show` (the DIDs and handles used) and counts
+  `showAuthorActions`, `showThreadActions`, `showActorActions` and `showPostsLeftOut`. The
+  show's account comes from config `show`: `path` (the root `show.config.json`, `bluesky.did`
+  and `handle`), `handlesPath` (the scraper's `config/show.json`, `handles`: DIDs, and handles
+  matched against fetched repos) and `clusterPath` (the scraper's `config/cluster.json`,
+  `showAccount.did`), each relative to the config file. **Solve is unchanged**: the show's
+  account stays in the trust matrix like any account. It is not a seed (its follows are), so
+  its trust is only what the seeds give it, and leaving it in keeps the trust the seeds pass
+  through it to the accounts it follows and interacts with; `accounts.tsv` can list it.
+- **One author's share** (`--max-per-author N`, config `rank.maxPerAuthor`, 0 = off, the
+  default): at most N threads by one root author in `threads.tsv`, that author's best first;
+  later ones are skipped (the ranks close up) and counted as `threadsOverAuthorCap` in
+  `rank.json` (over every thread scored, so it can count ones below `--top`). `posts.tsv` and
+  every score are unchanged. With the cap off the list is exactly what it was.
 - **Trust vectors** are reused or solved: each `solve` and `rank` writes `trust/<month>.key`
   beside `trust/<month>.bin`, a fingerprint (FNV-1a 64) of the config file's bytes, the lengths
   of `accounts.tsv`, `subjects.tsv` and `repos.tsv` (append-only: they grow with every repo
@@ -277,7 +307,7 @@ ends in the scraper's form, `2026-11-27T0000Z_2026-12-04T0000Z`):
 | `threads.tsv` | `rank score root author month posts actors root_known`; `root` is the lone post's address when `root_known` is 0 |
 | `accounts.tsv` | `rank did handle trust fetched seed`: the mean of the window's monthly vectors, top `--accounts` (`rank.accounts`, 1000) |
 | `hydrate.txt` | the addresses in `posts.tsv` with `text_known` 0, in rank order: the posts a later AppView `getPosts` step must hydrate (not built here) |
-| `rank.json` | `format: late-cluster-trust-rank/1`: the window (`start`, `end`, `months`), likes on or off, the action weights, `configHash`, `trustKey`, the seeds, accounts and fetched repos, the unfetched share per month and its mean, the limits, counts (actions in the window, counted, self-actions, excluded actors, authors and threads, likes ignored, posts and threads scored and written, hydrate) and warnings |
+| `rank.json` | `format: late-cluster-trust-rank/1`: the window (`start`, `end`, `months`), likes on or off, the action weights, `configHash`, `trustKey`, the seeds, accounts and fetched repos, the unfetched share per month and its mean, the limits (with `maxPerAuthor`), `show` (the show's DIDs and handles), counts (actions in the window, counted, self-actions, excluded actors, authors and threads, the show's as actor, author and thread root and its posts left out, likes ignored, posts and threads scored and written, threads over the author cap, hydrate) and warnings |
 
 ## The maths
 
@@ -387,6 +417,9 @@ The scraper's rules apply (`packages/scraper/README.md`, "Consent and safety"):
   never committed, printed in a report or quoted. So are `rank`'s outputs and the comparison:
   rankings of who attends to whom. `rank` writes no post text (`text_known` only says whether
   the log holds it), and an excluded account's posts never appear, not even as an address.
+- The show's own posts, and threads rooted on them, are left out of `rank` and of the
+  comparison's trust side and counted, as the digest moves posts about the show to the
+  reviewers. This is a matter of like for like, not consent; the show stays in the trust matrix.
 
 ## Politeness
 
@@ -412,10 +445,11 @@ are honoured, and certificates come from the system store plus `SSL_CERT_FILE` /
 | `likes.enabled` | true | see "The likes switch" |
 | `solve.restart`, `tolerance`, `maxIterations`, `top` | 0.15, 1e-9, 200, 1000 | the solver, and rows written per month |
 | `frontier.top`, `stopShare` | 200, 0.05 | how many to list, and when the crawl can stop |
-| `rank.top`, `perMonth`, `accounts` | 1000, 300, 1000 | posts and threads for one window, per month with `--all-months`, rows in the window's `accounts.tsv` |
+| `rank.top`, `perMonth`, `accounts`, `maxPerAuthor` | 1000, 300, 1000, 0 | posts and threads for one window, per month with `--all-months`, rows in the window's `accounts.tsv`, threads one root author may hold in `threads.tsv` (0: no cap) |
 | `crawl.maxRepos`, `maxRounds` | 200, 8 | `trust crawl`'s budget of repos over the whole crawl, and its rounds |
 | `fetch.*` | see the file | politeness, budget, ceiling, memory limit before spilling to disk, lookback |
 | `optOut.path` | the scraper's `optout.json` | relative to the config's folder |
+| `show.path`, `handlesPath`, `clusterPath` | the root `show.config.json`, the scraper's `show.json` and `cluster.json` | the show's own account, set aside by `trust rank` (see there); each optional, relative to the config's folder |
 
 ## Measured
 
