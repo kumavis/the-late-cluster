@@ -314,7 +314,7 @@ export function compare({ digest: D, rank: R, optOut, show = { dids: [], handles
   const threadRows = trustThreads.slice(0, Math.max(top, 30)).map((t) => {
     let s = uriToStory.get(t.root) ?? null
     for (const p of postsOfThread.get(t.root) ?? []) if (!s) s = uriToStory.get(p.uri) ?? null
-    return { root: t.root, author: t.author, label: who(t.author), trustRank: t.pos, score: Number(t.score), posts: Number(t.posts), actors: Number(t.actors), rootKnown: t.root_known === '1', story: storyRef(s) }
+    return { root: t.root, author: t.author, label: who(t.author), trustRank: t.pos, score: Number(t.score), featuredFactor: t.featuredFactor ? Number(t.featuredFactor) : null, posts: Number(t.posts), actors: Number(t.actors), rootKnown: t.root_known === '1', story: storyRef(s) }
   })
   const postRows = trustPosts.slice(0, Math.max(top, 30)).map((p) => {
     const s = uriToStory.get(p.uri) ?? (p.thread_root !== '-' ? uriToStory.get(p.thread_root) : null) ?? null
@@ -363,6 +363,7 @@ export function compare({ digest: D, rank: R, optOut, show = { dids: [], handles
     trust: {
       dir: R.dir, label: meta.label, months: meta.window?.months ?? [], likes: meta.likes, seeds: (meta.seeds ?? []).length, unfetchedShareMean: meta.unfetchedShareMean,
       configHash: meta.configHash, counts: meta.counts, followers: meta.followers ?? null, warnings: meta.warnings ?? [],
+      featured: featuredRule(meta.featured),
     },
     withheld,
     show: { dids: [...showSet].sort(), handles: [...showHandles].sort() },
@@ -373,6 +374,16 @@ export function compare({ digest: D, rank: R, optOut, show = { dids: [], handles
     concentration: conc,
   }
   return { json, md: renderMarkdown(json) }
+}
+
+/** The featured-author rule `trust rank` ran with (rank.json's `featured`), counts only; null when the rank predates it. */
+function featuredRule(f) {
+  if (!f || typeof f !== 'object') return null
+  if (!f.enabled) return { enabled: false, why: f.why ?? null }
+  return {
+    enabled: true, lastFactor: f.lastFactor, recovery: f.recovery, roles: f.roles ?? null, asOf: f.asOf ?? null,
+    airedEpisodes: f.airedEpisodes ?? [], accountsDampened: f.accountsDampened ?? 0, byFactor: f.byFactor ?? [], ledgerHash: f.ledgerHash ?? null,
+  }
 }
 
 const esc = (s) => String(s ?? '').replace(/\|/g, '\\|')
@@ -446,6 +457,14 @@ export function renderMarkdown(j) {
   const cl = (x, what) => `${what}: ${x.items} items from ${x.authors} authors; the top 10 authors hold ${pct(x.top10)}; featured by the show before: ${x.featured} of ${x.featuredKnown} known (${pct(x.featuredShare)})${x.featuredUnknown ? `, ${x.featuredUnknown} authors the digest does not list` : ''}.`
   L.push(`- ${cl(c.scraper, `The digest's top ${j.top} stories (by lead author)`)}`)
   L.push(`- ${cl(c.trust, `Trust's top ${j.top} threads (by root author)`)}`)
+  const f = j.trust.featured
+  if (f?.enabled) {
+    const by = f.byFactor.length ? f.byFactor.map((b) => `${b.accounts} at ${b.factor} (k = ${b.k})`).join(', ') : 'nobody'
+    const asOf = f.asOf?.episode ? `as if ${f.asOf.episode} were the latest` : f.asOf?.time ? `as of ${f.asOf.time.slice(0, 10)}` : ''
+    L.push(`- Trust's ranking dampens the authors the show featured: a post's or thread's score times 1 - (1 - ${f.lastFactor}) × ${f.recovery}^(k-1), k being the aired episodes since the author's last appearance${f.roles ? ` as ${f.roles.join(' or ')}` : ''} (aired: ${f.airedEpisodes.join(', ') || 'none'}${asOf ? `; ${asOf}` : ''}). Accounts dampened: ${by}. The shares above are of the dampened ranking.`)
+  } else if (f && !f.enabled) {
+    L.push(`- Trust's ranking does not dampen featured authors in this run${f.why ? ` (${f.why})` : ''}.`)
+  }
   L.push('')
   L.push(`Authors holding ${REPEAT_AUTHOR_MIN} or more of a side's top ${j.top} (a reading aid; neither ranking is changed by it):`)
   L.push('')

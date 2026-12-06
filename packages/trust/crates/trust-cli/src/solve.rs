@@ -249,13 +249,24 @@ pub struct SolveArgs {
     pub top: usize,
 }
 
-pub fn trust_dir(log: &Log) -> PathBuf {
-    log.dir.join("trust")
+/// Where a month's vectors are kept: `trust/`, or `trust/restart-<a>/` for vectors solved with a
+/// `--restart` other than the config's, so that both sets stay side by side.
+pub fn trust_dir(cfg: &Config, log: &Log) -> PathBuf {
+    match cfg.restart_override {
+        None => log.dir.join("trust"),
+        Some(a) => log.dir.join("trust").join(restart_label(a)),
+    }
+}
+
+/// `restart-0.05`: the folder and label suffix for a `--restart` override.
+pub fn restart_label(a: f64) -> String {
+    format!("restart-{a}")
 }
 
 /// What a month's trust vector depends on besides the month itself: the config file, the log
 /// (its three append-only tables grow with every committed repo, so their lengths change
-/// whenever the log does), the seeds and the exclusions. Written next to each `.bin` as
+/// whenever the log does), the seeds, the exclusions and a `--restart` override. The show's
+/// ledger is not part of it: dampening featured authors happens after the solve. Written next to each `.bin` as
 /// `<month>.key`; a `.bin` whose key differs is stale.
 pub fn freshness_key(cfg: &Config, log: &Log, pop: &Population) -> String {
     let mut bytes: Vec<u8> = vec![];
@@ -277,17 +288,22 @@ pub fn freshness_key(cfg: &Config, log: &Log, pop: &Population) -> String {
             bytes.extend_from_slice(&(i as u64).to_le_bytes());
         }
     }
+    // Only an override is added, so the default vectors' keys are what they were.
+    if let Some(a) = cfg.restart_override {
+        bytes.extend_from_slice(b"restart");
+        bytes.extend_from_slice(&a.to_le_bytes());
+    }
     format!("{:016x}", crate::config::fnv1a(&bytes))
 }
 
-pub fn write_key(log: &Log, m: Month, key: &str) -> Result<()> {
-    let p = trust_dir(log).join(format!("{m}.key"));
+pub fn write_key(cfg: &Config, log: &Log, m: Month, key: &str) -> Result<()> {
+    let p = trust_dir(cfg, log).join(format!("{m}.key"));
     std::fs::write(&p, format!("{key}\n")).with_context(|| format!("writing {}", p.display()))
 }
 
 /// The stored vector for `m`, if its key matches and its length fits the population.
-pub fn fresh_vector(log: &Log, m: Month, key: &str, n: usize) -> Option<Vec<f64>> {
-    let dir = trust_dir(log);
+pub fn fresh_vector(cfg: &Config, log: &Log, m: Month, key: &str, n: usize) -> Option<Vec<f64>> {
+    let dir = trust_dir(cfg, log);
     let k = std::fs::read_to_string(dir.join(format!("{m}.key"))).ok()?;
     if k.trim() != key {
         return None;
@@ -389,7 +405,7 @@ pub fn run(cfg: &Config, log: &Log, args: &SolveArgs) -> Result<()> {
             v
         }
     };
-    let dir = trust_dir(log);
+    let dir = trust_dir(cfg, log);
     std::fs::create_dir_all(&dir)?;
     let opts = options(cfg);
     let p = pre_trust_checked(&pop)?;
@@ -411,7 +427,7 @@ pub fn run(cfg: &Config, log: &Log, args: &SolveArgs) -> Result<()> {
         let unfetched = pop.unfetched_share(&s.t);
         write_bin(&dir.join(format!("{m}.bin")), &s.t)?;
         write_top(&dir.join(format!("{m}.tsv")), log, &pop, &s.t, args.top)?;
-        write_key(log, m, &key)?;
+        write_key(cfg, log, m, &key)?;
         let mut extra = String::new();
         if args.per_seed {
             let k = pop.seeds.len();
@@ -557,13 +573,18 @@ pub struct TopList {
     pub dids: Vec<String>,
 }
 
-pub fn top_list_path(log: &Log) -> PathBuf {
-    log.dir.join("crawl-top.tsv")
+/// `<dir>/crawl-top.tsv`, or beside the vectors under `trust/restart-<a>/` for a `--restart`
+/// override, so a crawl at another restart is not compared with the default's rounds.
+pub fn top_list_path(cfg: &Config, log: &Log) -> PathBuf {
+    match cfg.restart_override {
+        None => log.dir.join("crawl-top.tsv"),
+        Some(_) => trust_dir(cfg, log).join("crawl-top.tsv"),
+    }
 }
 
 impl TopList {
-    pub fn read(log: &Log) -> Option<TopList> {
-        let text = std::fs::read_to_string(top_list_path(log)).ok()?;
+    pub fn read(cfg: &Config, log: &Log) -> Option<TopList> {
+        let text = std::fs::read_to_string(top_list_path(cfg, log)).ok()?;
         let mut t = TopList::default();
         for line in text.lines() {
             if let Some(meta) = line.strip_prefix("# ") {
@@ -582,12 +603,15 @@ impl TopList {
         Some(t)
     }
 
-    pub fn write(&self, log: &Log) -> Result<()> {
+    pub fn write(&self, cfg: &Config, log: &Log) -> Result<()> {
         let mut text = format!("# month={} round={} stable={}\nrank\tdid\n", self.month, self.round, self.stable);
         for (i, d) in self.dids.iter().enumerate() {
             text.push_str(&format!("{}\t{d}\n", i + 1));
         }
-        let p = top_list_path(log);
+        let p = top_list_path(cfg, log);
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+        }
         let tmp = p.with_extension("tsv.tmp");
         std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
         std::fs::rename(&tmp, &p).with_context(|| format!("writing {}", p.display()))

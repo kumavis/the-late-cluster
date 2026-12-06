@@ -4,6 +4,7 @@
 pub mod cli;
 pub mod config;
 pub mod extract;
+pub mod featured;
 pub mod fetch;
 pub mod ids;
 pub mod log;

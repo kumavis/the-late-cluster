@@ -24,8 +24,14 @@
 //! seeds, each once at its strongest action, weighted by trust exactly as above), with the
 //! author's follow distance from the seeds and rank in the window's trust list. Who acted is
 //! never written, only how many.
+//!
+//! Featured authors (`rank.featured`, see `featured.rs`): the score of every post written, and
+//! every thread rooted, by an account the show featured recently is multiplied by a factor that
+//! recovers with each aired episode since, in both rankings, before anything is cut or capped.
+//! The rows keep the undamped `rawScore` and the `featuredFactor` beside `score`.
 
 use crate::config::{Config, RankOutside};
+use crate::featured::{Featured, FeaturedArgs};
 use crate::ids::AccountList;
 use crate::log::{Kind, Log};
 use crate::solve::{self, MonthlyGraphs, Population};
@@ -66,6 +72,8 @@ pub struct RankArgs {
     /// The cluster (`--members`: the scraper's members and seeds). When given, `outside.tsv`
     /// and `outside-threads.tsv` are written too.
     pub members: Option<AccountList>,
+    /// `--no-featured`, `--featured-factor`, `--as-of-episode`.
+    pub featured: FeaturedArgs,
 }
 
 /// The kinds that act on a post, in column order.
@@ -101,7 +109,12 @@ pub fn author_of(uri: &str) -> Option<&str> {
 pub struct PostRow {
     pub uri: String,
     pub author: String,
+    /// The score ranked by: `raw_score * featured_factor`.
     pub score: f64,
+    /// The sum over actors, before dampening.
+    pub raw_score: f64,
+    /// The author's featured factor; 1 when none.
+    pub featured_factor: f64,
     /// The month of the post's first counted action in the window (with `--all-months`, the
     /// month it was ranked in).
     pub month: Month,
@@ -118,7 +131,11 @@ pub struct ThreadRow {
     pub root: String,
     pub root_known: bool,
     pub author: String,
+    /// The score ranked by: `raw_score * featured_factor`.
     pub score: f64,
+    pub raw_score: f64,
+    /// The root author's featured factor; 1 when none.
+    pub featured_factor: f64,
     pub month: Month,
     pub posts: usize,
     pub actors: usize,
@@ -379,7 +396,18 @@ pub fn aggregate(log: &Log, idx: &PostIndex, mut acts: Vec<Act>) -> (Vec<PostRow
             th.2 = month;
         }
         thread_acts.extend(actors.iter().map(|a| (tid, a.src, a.best)));
-        rows.push(PostRow { text_known: idx.known.contains(&uri), uri, author, score, month, actors: actors.len(), kinds, thread: root });
+        rows.push(PostRow {
+            text_known: idx.known.contains(&uri),
+            uri,
+            author,
+            score,
+            raw_score: score,
+            featured_factor: 1.0,
+            month,
+            actors: actors.len(),
+            kinds,
+            thread: root,
+        });
     }
 
     thread_acts.par_sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(b.2.total_cmp(&a.2)));
@@ -403,6 +431,8 @@ pub fn aggregate(log: &Log, idx: &PostIndex, mut acts: Vec<Act>) -> (Vec<PostRow
             root,
             root_known: known,
             score: tscore[i],
+            raw_score: tscore[i],
+            featured_factor: 1.0,
             month,
             posts: n,
             actors: tactors[i],
@@ -412,6 +442,24 @@ pub fn aggregate(log: &Log, idx: &PostIndex, mut acts: Vec<Act>) -> (Vec<PostRow
     rows.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.uri.cmp(&b.uri)));
     trows.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.root.cmp(&b.root)));
     (rows, trows)
+}
+
+/// Multiply each post's and thread's score by its author's featured factor and rank again, as
+/// `aggregate` ranks (score, then address). Nothing changes when nobody is dampened.
+pub fn dampen(posts: &mut [PostRow], threads: &mut [ThreadRow], featured: &Featured) {
+    if featured.factor.is_empty() {
+        return;
+    }
+    for r in posts.iter_mut() {
+        r.featured_factor = featured.of(&r.author);
+        r.score = r.raw_score * r.featured_factor;
+    }
+    for t in threads.iter_mut() {
+        t.featured_factor = featured.of(&t.author);
+        t.score = t.raw_score * t.featured_factor;
+    }
+    posts.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.uri.cmp(&b.uri)));
+    threads.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.root.cmp(&b.root)));
 }
 
 /// Keep at most `cap` threads per root author, best first (the list is already ranked); 0 keeps
@@ -577,6 +625,7 @@ pub fn outside_window(
     cluster: &Cluster,
     hops: &dyn Fn(&str) -> Option<u32>,
     o: &RankOutside,
+    featured: &Featured,
     counts: &mut OutsideCounts,
 ) -> (Vec<PostRow>, Vec<ThreadRow>) {
     let mut outside_author: HashMap<u32, bool> = HashMap::new();
@@ -591,7 +640,8 @@ pub fn outside_window(
         .copied()
         .collect();
     counts.actions += kept.len() as u64;
-    let (mut posts, threads) = aggregate(log, idx, kept);
+    let (mut posts, mut threads) = aggregate(log, idx, kept);
+    dampen(&mut posts, &mut threads, featured);
     counts.posts_scored += posts.len();
     let (mut threads, rooted_in): (Vec<ThreadRow>, Vec<ThreadRow>) = threads.into_iter().partition(|t| !cluster.dids.contains(&t.author));
     counts.threads_rooted_in_cluster += rooted_in.len();
@@ -616,7 +666,7 @@ pub type MonthlyTrust = (BTreeMap<Month, Vec<f64>>, Vec<(Month, bool)>);
 /// Trust vectors for `months` (ascending): reused when fresh, solved and written otherwise.
 pub fn trust_for(cfg: &Config, log: &Log, pop: &Population, months: &[Month]) -> Result<MonthlyTrust> {
     let key = solve::freshness_key(cfg, log, pop);
-    let dir = solve::trust_dir(log);
+    let dir = solve::trust_dir(cfg, log);
     std::fs::create_dir_all(&dir)?;
     let mut graphs = MonthlyGraphs::new(cfg, log, pop)?;
     let p = solve::pre_trust_checked(pop)?;
@@ -625,7 +675,7 @@ pub fn trust_for(cfg: &Config, log: &Log, pop: &Population, months: &[Month]) ->
     let mut how = vec![];
     let mut warm: Option<Vec<f64>> = None;
     for &m in months {
-        if let Some(t) = solve::fresh_vector(log, m, &key, pop.n()) {
+        if let Some(t) = solve::fresh_vector(cfg, log, m, &key, pop.n()) {
             warm = Some(t.clone());
             out.insert(m, t);
             how.push((m, false));
@@ -638,7 +688,7 @@ pub fn trust_for(cfg: &Config, log: &Log, pop: &Population, months: &[Month]) ->
         }
         solve::write_bin(&dir.join(format!("{m}.bin")), &s.t)?;
         solve::write_top(&dir.join(format!("{m}.tsv")), log, pop, &s.t, cfg.solve.top)?;
-        solve::write_key(log, m, &key)?;
+        solve::write_key(cfg, log, m, &key)?;
         warm = Some(s.t.clone());
         out.insert(m, s.t);
         how.push((m, true));
@@ -737,6 +787,10 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
         warnings.push(format!("the window runs past the log's last month ({last})"));
     }
     let (trust, how) = trust_for(cfg, log, &pop, &months)?;
+    let featured = Featured::load(cfg, &args.featured, until)?;
+    for p in &featured.problems {
+        eprintln!("rank: ledger: {p}");
+    }
     let idx = index_posts(log)?;
     let show = show_dids(log, &args.show);
     let mut counts = Counts::default();
@@ -748,13 +802,14 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
     let mut ocounts = OutsideCounts::default();
     let piece = |s: i64, u: i64, counts: &mut Counts, oc: &mut OutsideCounts| -> Result<Pieces> {
         let acts = collect_acts(cfg, log, &pop, &trust, &idx, &show, s, u, counts)?;
-        let outside = cluster.as_ref().map(|c| outside_window(log, &idx, &acts, c, &hop_of, &cfg.rank.outside, oc));
+        let outside = cluster.as_ref().map(|c| outside_window(log, &idx, &acts, c, &hop_of, &cfg.rank.outside, &featured, oc));
         // With the cluster known, each thread also says how many of its actors are the cluster's.
         let in_cluster: Option<HashMap<String, usize>> = cluster.as_ref().map(|c| {
             let mine: Vec<Act> = acts.iter().filter(|a| c.in_cluster[a.1 as usize]).copied().collect();
             aggregate(log, &idx, mine).1.into_iter().map(|t| (t.root, t.actors)).collect()
         });
-        let (p, mut t) = aggregate(log, &idx, acts);
+        let (mut p, mut t) = aggregate(log, &idx, acts);
+        dampen(&mut p, &mut t, &featured);
         if let Some(m) = &in_cluster {
             for th in &mut t {
                 th.member_actors = Some(m.get(&th.root).copied().unwrap_or(0));
@@ -807,7 +862,10 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
         threads.truncate(args.top);
     }
 
-    let label = args.label.clone().unwrap_or_else(|| default_label(&args.window));
+    let label = args.label.clone().unwrap_or_else(|| match cfg.restart_override {
+        None => default_label(&args.window),
+        Some(a) => format!("{}-{}", default_label(&args.window), solve::restart_label(a)),
+    });
     if label.is_empty() || label.contains('/') || label.starts_with('.') {
         bail!("--label: {label:?} is not a folder name");
     }
@@ -832,7 +890,10 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
         }
     }
     let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("posts.tsv"))?);
-    write!(f, "rank\tscore\turi\tauthor\tmonth\tactors\treplies\tquotes\treposts\tlikes\tthread_root\ttext_known")?;
+    write!(
+        f,
+        "rank\tscore\trawScore\tfeaturedFactor\turi\tauthor\tmonth\tactors\treplies\tquotes\treposts\tlikes\tthread_root\ttext_known"
+    )?;
     if args.followers.is_some() {
         write!(f, "\tfollowers\tadjusted\tadjusted_rank")?;
     }
@@ -840,9 +901,11 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
     for (i, r) in posts.iter().enumerate() {
         write!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             i + 1,
             e(r.score),
+            e(r.raw_score),
+            r.featured_factor,
             r.uri,
             r.author,
             r.month,
@@ -865,7 +928,7 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
     f.flush()?;
 
     let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("threads.tsv"))?);
-    write!(f, "rank\tscore\troot\tauthor\tmonth\tposts\tactors\troot_known")?;
+    write!(f, "rank\tscore\trawScore\tfeaturedFactor\troot\tauthor\tmonth\tposts\tactors\troot_known")?;
     if cluster.is_some() {
         write!(f, "\tmemberActors\tauthorHops")?;
     }
@@ -873,9 +936,11 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
     for (i, t) in threads.iter().enumerate() {
         write!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             i + 1,
             e(t.score),
+            e(t.raw_score),
+            t.featured_factor,
             t.root,
             t.author,
             t.month,
@@ -941,14 +1006,16 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
         let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("outside.tsv"))?);
         writeln!(
             f,
-            "rank\tscore\turi\tauthor\tmonth\tmemberActors\treplies\tquotes\treposts\tlikes\tthread_root\tauthorHops\tauthorTrustRank\ttext_known"
+            "rank\tscore\trawScore\tfeaturedFactor\turi\tauthor\tmonth\tmemberActors\treplies\tquotes\treposts\tlikes\tthread_root\tauthorHops\tauthorTrustRank\ttext_known"
         )?;
         for (i, r) in op.iter().enumerate() {
             writeln!(
                 f,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 i + 1,
                 e(r.score),
+                e(r.raw_score),
+                r.featured_factor,
                 r.uri,
                 r.author,
                 r.month,
@@ -965,13 +1032,18 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
         }
         f.flush()?;
         let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("outside-threads.tsv"))?);
-        writeln!(f, "rank\tscore\troot\tauthor\tmonth\tposts\tmemberActors\tauthorHops\tauthorTrustRank\troot_known")?;
+        writeln!(
+            f,
+            "rank\tscore\trawScore\tfeaturedFactor\troot\tauthor\tmonth\tposts\tmemberActors\tauthorHops\tauthorTrustRank\troot_known"
+        )?;
         for (i, t) in ot.iter().enumerate() {
             writeln!(
                 f,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 i + 1,
                 e(t.score),
+                e(t.raw_score),
+                t.featured_factor,
                 t.root,
                 t.author,
                 t.month,
@@ -1038,6 +1110,7 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
         "likes": cfg.likes.enabled,
         "weights": { "reply": cfg.weights.reply, "quote": cfg.weights.quote, "repost": cfg.weights.repost, "like": cfg.weights.like },
         "configHash": format!("{:016x}", cfg.hash),
+        "restart": { "value": cfg.solve.restart, "override": cfg.restart_override.is_some(), "vectors": solve::trust_dir(cfg, log).strip_prefix(&log.dir).map(|p| p.display().to_string()).unwrap_or_default() },
         "trustKey": solve::freshness_key(cfg, log, &pop),
         "seeds": pop.seeds.iter().map(|&s| pop.dids[s as usize].clone()).collect::<Vec<_>>(),
         "accountsInLog": log.accounts.len(),
@@ -1072,6 +1145,17 @@ pub fn run(cfg: &Config, log: &Log, args: &RankArgs) -> Result<RankOutcome> {
         "warnings": warnings,
     });
     let mut meta = meta;
+    let mut fm = featured.meta.clone();
+    if featured.enabled {
+        let pd = posts.iter().filter(|r| r.featured_factor < 1.0).count();
+        let td = threads.iter().filter(|t| t.featured_factor < 1.0).count();
+        fm["written"] = json!({ "postsDampened": pd, "threadsDampened": td });
+        if let Some((op, ot)) = &outside {
+            fm["written"]["outsidePostsDampened"] = json!(op.iter().filter(|r| r.featured_factor < 1.0).count());
+            fm["written"]["outsideThreadsDampened"] = json!(ot.iter().filter(|t| t.featured_factor < 1.0).count());
+        }
+    }
+    meta["featured"] = fm;
     if let Some(o) = outside_meta {
         meta["outside"] = o;
     }

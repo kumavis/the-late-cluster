@@ -129,6 +129,13 @@ npm run trust -- crawl --dir data/trust/ep4 --seeds data/trust/ep4/seeds.txt --s
 npm run trust -- rank --dir data/trust/ep4 --seeds data/trust/ep4/seeds.txt \
   --since <window.start> --until <window.end>
 #    -> data/trust/ep4/rank/<label>/, the label in the scraper's form
+#    Authors the show featured recently are dampened (rank.featured, from docs/ledger/): the
+#    latest aired episode's at 0.5, the one before at 0.75, and so on. To see the window
+#    without it: add --no-featured --label <label>-unfeatured. To re-run a past window as it
+#    stood then: --as-of-episode <id>, counting k as if <id> were the latest aired episode.
+#    To try another restart without editing the config (lower reaches further from the seeds):
+#    add --restart 0.05; its vectors go to trust/restart-0.05/ beside the default ones, and the
+#    default label gains -restart-0.05, so the two rankings sit side by side for step 5.
 
 # 5. Side by side: compare.json and compare.md in data/compare/<digest label>__<rank label>/.
 npm run trust:compare -- --digest $W --rank data/trust/ep4/rank/<label>
@@ -335,7 +342,7 @@ The same extraction from a CAR on disk: what the tests drive, and how a person c
 pilot by hand on a repo downloaded some other way. The CAR's commit must name `--did`. An
 excluded DID is refused (exit 1). A DID already settled is a no-op.
 
-### `trust solve --dir <dir> --seeds <list> [--month 2026-03 | --all-months] [--per-seed] [--top 1000]`
+### `trust solve --dir <dir> --seeds <list> [--month 2026-03 | --all-months] [--per-seed] [--top 1000] [--restart <a>]`
 
 Builds each month's local-trust matrix from the log (see "Weights and time"), solves it, and
 writes `trust/<month>.bin`, `trust/<month>.tsv` and, with `--per-seed`,
@@ -345,7 +352,16 @@ the last, each month warm-started from the one before; a single `--month` warm-s
 previous month's `.bin` when there is one. One line per month: accounts, edges, iterations,
 residual, the unfetched share and the time.
 
-### `trust frontier --dir <dir> --seeds <list> [--top 200] [--month …] [--out <file>]`
+**`--restart <a>`** (also on `frontier`, `crawl` and `rank`) solves with restart `a` instead of
+`solve.restart`, without editing the config. The restart is the share of trust sent back to the
+seeds at every step, so **a lower restart reaches further from the seeds** (more trust flows
+along longer paths) and a higher one keeps trust near them. Vectors solved with an override are
+written under `trust/restart-<a>/` (`.bin`, `.tsv`, `.key`, and a crawl's `crawl-top.tsv`) and
+the override is part of their key, so they never overwrite, and are never mistaken for, the
+default ones in `trust/`, and switching back and forth re-solves neither set. The config's own
+value given as `--restart` is no override.
+
+### `trust frontier --dir <dir> --seeds <list> [--top 200] [--month …] [--out <file>] [--restart <a>]`
 
 Solves the latest month (or `--month`) and prints the highest-trust accounts whose repos are not
 in the log and can still be fetched, one DID per line (to stdout, or `--out`), ready for the
@@ -355,7 +371,7 @@ next `fetch --dids`. An account recorded `unreachable` less than
 `crawl.stableTop`'s overlap and Spearman against that last crawl round, and whether that counts
 as stable. It never changes `crawl-top.tsv`.
 
-### `trust crawl --dir <dir> --seeds <list> [--max-repos 200] [--max-rounds 8] [--since <date>] [--top 200] [--month …] [--max-bytes <n>]`
+### `trust crawl --dir <dir> --seeds <list> [--max-repos 200] [--max-rounds 8] [--since <date>] [--top 200] [--month …] [--max-bytes <n>] [--restart <a>]`
 
 The adaptive crawl as one command, built from `fetch` and `frontier`. Round 1 fetches the
 seeds; every round then solves the latest month (or `--month`) and fetches the next `--top`
@@ -392,7 +408,7 @@ crawl: stopped: the ranking is stable: the top 200 held for 2 rounds running (ov
 (it is not recorded, so a second `crawl` asks again); `unreachable` is recorded and is not a
 failure. Resuming a crawl on the same `--dir` skips everything settled.
 
-### `trust rank --dir <dir> --seeds <list> (--month 2026-03 | --since <date> --until <date> | --all-months) [--top 1000] [--per-month 300] [--accounts 1000] [--max-per-author 0] [--followers <tsv>] [--label <name>] [--members <file>]`
+### `trust rank --dir <dir> --seeds <list> (--month 2026-03 | --since <date> --until <date> | --all-months) [--top 1000] [--per-month 300] [--accounts 1000] [--max-per-author 0] [--followers <tsv>] [--label <name>] [--members <file>] [--featured-factor 0.5 \| --no-featured] [--as-of-episode <id>] [--restart <a>]`
 
 Ranks the posts acted on inside the window, and their threads, by the trust of who acted.
 
@@ -429,6 +445,47 @@ score(post) = Σ over distinct accounts u that replied to, quoted, reposted or l
   account stays in the trust matrix like any account. It is not a seed (its follows are), so
   its trust is only what the seeds give it, and leaving it in keeps the trust the seeds pass
   through it to the accounts it follows and interacts with; `accounts.tsv` can list it.
+- **Featured authors** (config `rank.featured`, on by default; the owner asked, 6 December
+  2026, that the ranking stop handing back the same guests). The ledger's tracker,
+  `docs/ledger/featured.json` (keyed by DID: `{ handle, appearances: [{ episode, date, role,
+  aired? }] }`), says who appeared where. An author whose most recent **aired** appearance was
+  k aired episodes ago (k = 1 for the latest aired episode) has the score of every post they
+  wrote and every thread they rooted multiplied by
+
+  ```
+  featuredFactor = 1 − (1 − lastFactor) × recovery^(k−1)      0.5, 0.75, 0.875, … (defaults 0.5, 0.5)
+  ```
+
+  in the main ranking and the outside ranking alike, before anything is cut, capped or ranked
+  (so `--max-per-author`, `--top` and the outside guards act on the dampened lists, and
+  `adjusted` with `--followers` is the dampened score over the log of followers). It applies to
+  them as **authors only**: their own replies, quotes, reposts and likes on other posts count at
+  full trust, and the solve never reads the ledger. *Aired* and the episodes' order are read
+  exactly as the scraper's `src/ledger.js` reads them: the ledger's `<episode-id>.json` files
+  (the tracker's folder) say an episode aired unless `"aired": false` or `"status": "draft"`;
+  its date is the file's `date`, else `airDate`, else `aired` when that is a string, else
+  `airDate` in `episodes/<id>/episode.json` (`rank.featured.episodesPath`); aired episodes are
+  ordered by that date, undated ones last, ties by id; one dated after the window's end has not
+  aired yet. An appearance does not count when it is marked `"aired": false`, when its episode
+  did not air, or (an episode the ledger does not list) when its own date is after the window's
+  end; such an unlisted episode is placed in the order by its appearances' date.
+  `rank.featured.roles` can restrict the count to some roles (`["spoke"]`); null counts all.
+  `--featured-factor <x>` replaces `lastFactor` for one run, `--no-featured` turns it off, and
+  `--as-of-episode <id>` counts k as if that aired episode were the latest (later episodes and
+  appearances in them are ignored, whatever the window), for re-running a past window as it
+  stood. A missing tracker is an error while it is on (`--no-featured` ranks without it).
+  `posts.tsv`, `threads.tsv`, `outside.tsv` and `outside-threads.tsv` carry `rawScore` (the sum
+  above) and `featuredFactor` (1 when none) right after `score`, which is the dampened value the
+  lists are ranked by. `rank.json`'s `featured` records the rule, `lastFactor` (and whether it
+  came from the flag), `recovery`, `roles`, what "as of" was, `airedEpisodes` (the order used,
+  oldest first), `accountsDampened` and `byFactor` (`k`, `factor`, how many accounts), the
+  dampened rows written (`written`), the ledger's problems and `ledgerHash` (FNV-1a of every
+  ledger file read); counts only, never a DID. Off, it is `{ "enabled": false, "why": … }`.
+  **Off, the files are what they were** apart from the two new columns (`score` equals
+  `rawScore`, the factor is 1) and `rank.json`'s new `featured` and `restart` keys (and its
+  `configHash` and `trustKey`, which change once because the config file gained this section).
+  The ledger is not part of the trust key: editing it changes `ledgerHash` and the ranking, and
+  re-solves nothing.
 - **One author's share** (`--max-per-author N`, config `rank.maxPerAuthor`, 0 = off, the
   default): at most N threads by one root author in `threads.tsv`, that author's best first;
   later ones are skipped (the ranks close up) and counted as `threadsOverAuthorCap` in
@@ -441,7 +498,10 @@ score(post) = Σ over distinct accounts u that replied to, quoted, reposted or l
   `.bin` with no `.key`, a different key or the wrong length is stale, and `rank` solves that
   month again (warm-started from the month before) and writes `.bin`, `.tsv` and `.key`. So
   fetching one more repo, changing a weight, the likes switch, the seeds or the exclusions
-  re-solves; re-running the same rank reuses.
+  re-solves; re-running the same rank reuses. `--restart <a>` keeps its own vectors under
+  `trust/restart-<a>/`, with the override in their key (see `trust solve`); the default label
+  then gains `-restart-<a>` (`2026-03-restart-0.05`), and `rank.json`'s `restart` gives the
+  value, whether it was an override and the vectors' folder.
 - `--all-months`: every month from the first with an interaction to the last, each ranked as its
   own window; the best `--per-month` (`rank.perMonth`, 300) posts and threads of each month are
   kept, so a post can appear once per month it was acted on. `--top` (`rank.top`, 1000) caps a
@@ -492,13 +552,13 @@ ends in the scraper's form, `2026-11-27T0000Z_2026-12-04T0000Z`):
 
 | file | what |
 |---|---|
-| `posts.tsv` | `rank score uri author month actors replies quotes reposts likes thread_root text_known` (+ `followers adjusted adjusted_rank`); `month` is the month of the post's first counted action (with `--all-months`, the month it was ranked in); the kind columns count distinct accounts, so one account can be in two; `thread_root` is `-` when unknown; `text_known` is 1 when the log holds the post itself (by a fetched account). No post text. |
-| `threads.tsv` | `rank score root author month posts actors root_known`; `root` is the lone post's address when `root_known` is 0 |
+| `posts.tsv` | `rank score rawScore featuredFactor uri author month actors replies quotes reposts likes thread_root text_known` (+ `followers adjusted adjusted_rank`); `month` is the month of the post's first counted action (with `--all-months`, the month it was ranked in); the kind columns count distinct accounts, so one account can be in two; `thread_root` is `-` when unknown; `text_known` is 1 when the log holds the post itself (by a fetched account). No post text. |
+| `threads.tsv` | `rank score rawScore featuredFactor root author month posts actors root_known`; `root` is the lone post's address when `root_known` is 0 |
 | `accounts.tsv` | `rank did handle trust fetched seed`: the mean of the window's monthly vectors, top `--accounts` (`rank.accounts`, 1000) |
 | `hydrate.txt` | the addresses in `posts.tsv` with `text_known` 0, in rank order: the posts a later AppView `getPosts` step must hydrate (not built here) |
-| `outside.tsv` | with `--members`: `rank score uri author month memberActors replies quotes reposts likes thread_root authorHops authorTrustRank text_known`; the kind columns count distinct cluster accounts |
-| `outside-threads.tsv` | with `--members`: `rank score root author month posts memberActors authorHops authorTrustRank root_known`; `posts` counts the thread's outside posts that were acted on |
-| `rank.json` | `format: late-cluster-trust-rank/1`: the window (`start`, `end`, `months`), likes on or off, the action weights, `configHash`, `trustKey`, the seeds, accounts and fetched repos, the unfetched share per month and its mean, the limits (with `maxPerAuthor`), `show` (the show's DIDs and handles), counts (actions in the window, counted, self-actions, excluded actors, authors and threads, the show's as actor, author and thread root and its posts left out, likes ignored, posts and threads scored and written, threads over the author cap, hydrate) and warnings |
+| `outside.tsv` | with `--members`: `rank score rawScore featuredFactor uri author month memberActors replies quotes reposts likes thread_root authorHops authorTrustRank text_known`; the kind columns count distinct cluster accounts |
+| `outside-threads.tsv` | with `--members`: `rank score rawScore featuredFactor root author month posts memberActors authorHops authorTrustRank root_known`; `posts` counts the thread's outside posts that were acted on |
+| `rank.json` | `format: late-cluster-trust-rank/1`: the window (`start`, `end`, `months`), likes on or off, the action weights, `configHash`, `trustKey`, the seeds, accounts and fetched repos, the unfetched share per month and its mean, the limits (with `maxPerAuthor`), `show` (the show's DIDs and handles), `restart` (the value, whether `--restart` overrode it, the vectors' folder), `featured` (see "Featured authors"), counts (actions in the window, counted, self-actions, excluded actors, authors and threads, the show's as actor, author and thread root and its posts left out, likes ignored, posts and threads scored and written, threads over the author cap, hydrate) and warnings |
 
 ## The maths
 
@@ -571,6 +631,7 @@ keys. A log fetched with the switch off has no likes in it, so turning it on mea
 | `trust/<yyyy-mm>.tsv` | the top N: `rank did handle trust fetched seed` |
 | `trust/<yyyy-mm>.per-seed.tsv` | the top N with each seed's share of their trust |
 | `trust/<yyyy-mm>.key` | the freshness key of the `.bin` beside it (see `trust rank`) |
+| `trust/restart-<a>/` | the same files (and the crawl's `crawl-top.tsv`) for vectors solved with `--restart <a>` |
 | `rank/<label>/` | `trust rank`'s output (see above) |
 
 **Events.** From each fetched account's own records: a reply (to the parent's author, subject the
@@ -647,6 +708,8 @@ are honoured, and certificates come from the system store plus `SSL_CERT_FILE` /
 | `solve.restart`, `tolerance`, `maxIterations`, `top` | 0.15, 1e-9, 200, 1000 | the solver, and rows written per month |
 | `frontier.top`, `stopShare` | 200, 0 | how many to list; an optional extra stop for the crawl, under this unfetched share (0: off) |
 | `rank.top`, `perMonth`, `accounts`, `maxPerAuthor` | 1000, 300, 1000, 0 | posts and threads for one window, per month with `--all-months`, rows in the window's `accounts.tsv`, threads one root author may hold in `threads.tsv` (0: no cap) |
+| `rank.featured.path`, `episodesPath` | the ledger's `featured.json`, `episodes/` | the tracker (its folder is the ledger, whose episode files give aired and order) and where `<id>/episode.json` gives an air date; relative to the config's folder; `episodesPath` null to skip |
+| `rank.featured.enabled`, `lastFactor`, `recovery`, `roles` | true, 0.5, 0.5, null | dampening featured authors (see `trust rank`): on or off, the factor for the latest aired episode, how much of the dampening stays per aired episode since, the roles that count (null: all) |
 | `rank.outside.minMemberActors`, `maxPerAuthor`, `minHops`, `top` | 3, 2, 0, 300 | `--members`: distinct cluster accounts an outside post or thread needs, posts and threads one author may hold (0: no cap), the fewest follow hops from the seeds an author may be (0: off; no known path always passes), rows written |
 | `crawl.maxRepos`, `maxRounds` | 200, 8 | `trust crawl`'s budget of repos over the whole crawl, and its rounds |
 | `crawl.stableTop`, `stableOverlap`, `stableSpearman`, `stableRounds` | 200, 0.95, 0.98, 2 | the stopping rule: the top N round against round, the overlap and Spearman a stable round needs, and how many stable rounds running stop the crawl |
@@ -723,6 +786,18 @@ run it.
   roots learned from replies, `hydrate.txt`, `accounts.tsv`, byte-identical output on a re-run
   and after the vectors are deleted, stale vectors re-solved after a new repo and a new seed
   list, likes off, `--followers`, `--all-months` with `--per-month`, bad windows.
+- Featured authors (`tests/rank.rs`, a ledger written in the test): the factor by k with the
+  defaults (0.5, 0.75, 0.875), with `--featured-factor 0.2` (0.2, 0.6, 0.8) and with roles
+  limited to `spoke`; an appearance marked `aired: false` and one in a draft episode ignored; an
+  author in two episodes taking the most recent; a featured seed's like and repost still counting
+  in full in the raw score, and the same trust vectors reused with it on or off; `--as-of-episode`
+  (and a draft or unknown id refused), an episode dated after the window's end not yet aired;
+  `--no-featured` giving `score` = `rawScore` and factor 1 everywhere, and files identical to a
+  ledger that names nobody; the outside ranking dampened too; a missing tracker refused unless
+  off. `featured.rs`: the factor formula. `--restart` (`tests/rank.rs`): vectors under
+  `trust/restart-<a>/` with their own key, the default `.bin` and `.key` untouched, both sets
+  reused afterwards, the config's own value no override, the default label, `solve` and
+  `frontier` taking it, and a bad value refused by all four commands.
 - `trust crawl` (`tests/fetch.rs`, the same stand-in server): three rounds widening from the
   seed to the frontier and stopping under `frontier.stopShare` when it is set, the budget
   stopping it, and a resumed crawl asking for nothing; the stability stop after two stable
@@ -763,7 +838,7 @@ fixtures, the group totals, the CLI and its exit codes.
 `test/compare.test.mjs` (Node, in the root `npm test`): fixtures in the digest's and `rank`'s
 shapes; the accounts overlap, Spearman, outsiders and least-trusted members; membership.json
 scores; story matching both ways (with `by-post.json`) and overlap at 10; what each alone found;
-concentration and the featured share; no post text, no opted-out account (matched by handle), no marked post, no
+concentration and the featured share, and the featured rule printed when `rank.json` has one (and not for an older rank); no post text, no opted-out account (matched by handle), no marked post, no
 withheld story, no handle the digest does not list; the window check and its override; the
 command's files and exit codes; `seeds.mjs` from membership.json, digest.json and a folder.
 

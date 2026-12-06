@@ -51,13 +51,20 @@ function digest() {
 }
 
 const tsv = (head, rows) => [head.join('\t'), ...rows.map((r) => r.join('\t'))].join('\n') + '\n'
+/** trust rank's columns since the featured rule: rawScore and featuredFactor after score. */
+const featuredCols = (head, rows, factor = () => '1') => {
+  const i = head.indexOf('score') + 1
+  return [[...head.slice(0, i), 'rawScore', 'featuredFactor', ...head.slice(i)], rows.map((r) => [...r.slice(0, i), r[i - 1], factor(r), ...r.slice(i)])]
+}
+const FEATURED = { enabled: true, rule: 'x', lastFactor: 0.5, recovery: 0.5, roles: null, asOf: { time: '2026-12-04T00:00:00Z' }, airedEpisodes: ['e1', 'e2'], accountsDampened: 2, byFactor: [{ k: 1, factor: 0.5, accounts: 1 }, { k: 2, factor: 0.75, accounts: 1 }], ledgerHash: 'abc' }
 
-function rankDir(root, { start = START, end = END } = {}) {
+function rankDir(root, { start = START, end = END, featured = FEATURED } = {}) {
   const dir = join(root, 'rank')
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'rank.json'), JSON.stringify({
     format: 'late-cluster-trust-rank/1', label: 'w', window: { kind: 'range', start: start.replace('.000', ''), end: end.replace('.000', ''), months: ['2026-11', '2026-12'] },
     likes: true, configHash: 'abc', seeds: [S], unfetchedShareMean: 0.12, counts: { postsScored: 9, threadsScored: 8, actionsCounted: 50 }, warnings: [],
+    ...(featured ? { featured } : {}),
   }))
   writeFileSync(join(dir, 'accounts.tsv'), tsv(['rank', 'did', 'handle', 'trust', 'fetched', 'seed'], [
     ['1', N1, 'n1.example', '3.0e-1', 'no', '-'],
@@ -67,7 +74,7 @@ function rankDir(root, { start = START, end = END } = {}) {
     ['5', M2, 'b.example', '5.0e-2', 'yes', '-'],
   ]))
   const th = ['rank', 'score', 'root', 'author', 'month', 'posts', 'actors', 'root_known']
-  writeFileSync(join(dir, 'threads.tsv'), tsv(th, [
+  writeFileSync(join(dir, 'threads.tsv'), tsv(...featuredCols(th, [
     ['1', '9e-1', uri(N1, 'x'), N1, '2026-11', '1', '4', '0'],
     ['2', '8e-1', uri(M1, 'a'), M1, '2026-11', '2', '3', '1'],
     ['3', '7e-1', uri(OPT, 'o'), OPT, '2026-11', '1', '2', '0'],
@@ -75,9 +82,9 @@ function rankDir(root, { start = START, end = END } = {}) {
     ['5', '5e-1', uri(R, 'r'), R, '2026-11', '1', '2', '0'],
     ['6', '4e-1', uri(M2, 'd'), M2, '2026-12', '1', '1', '0'],
     ['7', '3e-1', uri(Q, 'q'), Q, '2026-12', '1', '1', '0'],
-  ]))
+  ], (r) => (r[3] === M1 ? '0.5' : '1'))))
   const ph = ['rank', 'score', 'uri', 'author', 'month', 'actors', 'replies', 'quotes', 'reposts', 'likes', 'thread_root', 'text_known']
-  writeFileSync(join(dir, 'posts.tsv'), tsv(ph, [
+  writeFileSync(join(dir, 'posts.tsv'), tsv(...featuredCols(ph, [
     ['1', '9e-1', uri(N1, 'x'), N1, '2026-11', '4', '1', '0', '1', '2', '-', '0'],
     ['2', '8e-1', uri(M2, 'b'), M2, '2026-11', '3', '0', '0', '1', '2', uri(M1, 'a'), '1'],
     ['3', '7e-1', uri(OPT, 'o'), OPT, '2026-11', '2', '0', '0', '0', '2', '-', '1'],
@@ -85,7 +92,7 @@ function rankDir(root, { start = START, end = END } = {}) {
     ['5', '5e-1', uri(R, 'r'), R, '2026-11', '2', '0', '0', '0', '2', '-', '1'],
     ['6', '4e-1', uri(M2, 'd'), M2, '2026-12', '1', '0', '0', '0', '1', '-', '1'],
     ['7', '3e-1', uri(Q, 'q2'), Q, '2026-12', '1', '0', '0', '0', '1', uri(OPT, 'o'), '0'],
-  ]))
+  ])))
   return dir
 }
 
@@ -240,6 +247,23 @@ test('concentration: top authors and the featured share, where the digest marks 
   assert.equal(c.scraper.featured, 1, 'M1 spoke in the previous episode')
   assert.equal(c.trust.featuredUnknown, 1, 'N1 is not in the digest')
   assert.deepEqual(c.scraper.repeated, [])
+})
+
+test('concentration: the featured rule trust ranked with is printed when rank.json has one', () => {
+  const w = world()
+  const { json, md } = run(w)
+  assert.equal(json.trust.featured.lastFactor, 0.5)
+  assert.deepEqual(json.trust.featured.airedEpisodes, ['e1', 'e2'])
+  assert.equal(json.stories.trustThreads.find((t) => t.author === M1).featuredFactor, 0.5, 'the columns are read by name')
+  assert.match(md, /Trust's ranking dampens the authors the show featured: .*1 - \(1 - 0\.5\) × 0\.5\^\(k-1\).*aired: e1, e2; as of 2026-12-04\).*Accounts dampened: 1 at 0\.5 \(k = 1\), 1 at 0\.75 \(k = 2\)/)
+  const meta = JSON.parse(readFileSync(join(w.rankDir, 'rank.json'), 'utf8'))
+  writeFileSync(join(w.rankDir, 'rank.json'), JSON.stringify({ ...meta, featured: { enabled: false, why: '--no-featured' } }))
+  assert.match(run(w).md, /does not dampen featured authors in this run \(--no-featured\)/)
+  delete meta.featured
+  writeFileSync(join(w.rankDir, 'rank.json'), JSON.stringify(meta))
+  const old = run(w)
+  assert.equal(old.json.trust.featured, null)
+  assert.ok(!/dampen/.test(old.md), 'a rank from before the rule says nothing of it')
 })
 
 test('concentration: authors with three or more of a side\'s top N are listed with their counts', () => {

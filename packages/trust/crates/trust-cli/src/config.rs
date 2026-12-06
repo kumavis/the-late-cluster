@@ -103,11 +103,56 @@ pub struct Rank {
     /// The outside ranking (`trust rank --members`).
     #[serde(default)]
     pub outside: RankOutside,
+    /// Dampening the authors the show featured recently (`docs/ledger/featured.json`).
+    #[serde(default)]
+    pub featured: RankFeatured,
 }
 
 impl Default for Rank {
     fn default() -> Self {
-        Rank { top: 1000, per_month: 300, accounts: 1000, max_per_author: 0, outside: RankOutside::default() }
+        Rank {
+            top: 1000,
+            per_month: 300,
+            accounts: 1000,
+            max_per_author: 0,
+            outside: RankOutside::default(),
+            featured: RankFeatured::default(),
+        }
+    }
+}
+
+/// `rank.featured`: an author whose most recent aired appearance was k aired episodes ago has
+/// the score of every post and thread they wrote multiplied by
+/// `1 - (1 - last_factor) * recovery^(k-1)`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct RankFeatured {
+    /// The tracker, relative to the config file's folder. Its folder is the ledger, whose
+    /// `<episode-id>.json` files say which episodes aired and in what order.
+    pub path: String,
+    /// Where `<id>/episode.json` gives an episode's `airDate` when its ledger file has no date,
+    /// as the scraper reads it; null to skip.
+    pub episodes_path: Option<String>,
+    pub enabled: bool,
+    /// The factor for an author in the latest aired episode (k = 1).
+    pub last_factor: f64,
+    /// How much of the remaining dampening is kept per aired episode since.
+    pub recovery: f64,
+    /// Only appearances in these roles count ("spoke", "shown"); null counts every role.
+    pub roles: Option<Vec<String>>,
+}
+
+impl Default for RankFeatured {
+    fn default() -> Self {
+        RankFeatured {
+            path: "../../../docs/ledger/featured.json".into(),
+            episodes_path: Some("../../../episodes".into()),
+            enabled: true,
+            last_factor: 0.5,
+            recovery: 0.5,
+            roles: None,
+        }
     }
 }
 
@@ -194,6 +239,10 @@ pub struct Config {
     /// The folder the config file is in; relative paths in it resolve from here.
     #[serde(skip)]
     pub dir: PathBuf,
+    /// `--restart`, when it differs from `solve.restart` (which it then replaces): such vectors
+    /// are kept under `trust/restart-<a>/`, and the override is part of their key.
+    #[serde(skip)]
+    pub restart_override: Option<f64>,
 }
 
 /// The committed config, found from this crate's source folder.
@@ -209,6 +258,27 @@ impl Config {
         c.hash = fnv1a(text.as_bytes());
         c.validate()?;
         Ok(c)
+    }
+
+    /// Solve with restart `a` instead of `solve.restart`. The same value as the config's is no
+    /// override: the default vectors serve it.
+    pub fn set_restart(&mut self, a: f64) -> Result<()> {
+        if !(a > 0.0 && a < 1.0) {
+            bail!("--restart must be between 0 and 1, got {a}");
+        }
+        if a != self.solve.restart {
+            self.solve.restart = a;
+            self.restart_override = Some(a);
+        }
+        Ok(())
+    }
+
+    pub fn featured_path(&self) -> PathBuf {
+        self.dir.join(&self.rank.featured.path)
+    }
+
+    pub fn episodes_path(&self) -> Option<PathBuf> {
+        self.rank.featured.episodes_path.as_ref().map(|p| self.dir.join(p))
     }
 
     pub fn opt_out_path(&self) -> PathBuf {
@@ -260,6 +330,15 @@ impl Config {
         }
         if self.rank.outside.top == 0 || self.rank.outside.min_member_actors == 0 {
             bail!("rank.outside.top and rank.outside.minMemberActors must be at least 1");
+        }
+        let f = &self.rank.featured;
+        if !(0.0..=1.0).contains(&f.last_factor) || !(0.0..=1.0).contains(&f.recovery) {
+            bail!("rank.featured.lastFactor and rank.featured.recovery must be between 0 and 1");
+        }
+        if let Some(r) = &f.roles
+            && let Some(bad) = r.iter().find(|x| *x != "spoke" && *x != "shown")
+        {
+            bail!("rank.featured.roles: {bad:?} is not a role (\"spoke\" or \"shown\")");
         }
         if self.crawl.stable_top == 0 || self.crawl.stable_rounds == 0 {
             bail!("crawl.stableTop and crawl.stableRounds must be at least 1");
@@ -317,6 +396,12 @@ mod tests {
         assert_eq!(c.rank.per_month, 300);
         assert_ne!(c.hash, 0);
         assert_eq!(c.rank.max_per_author, 0, "the author cap is off by default");
+        let f = &c.rank.featured;
+        assert!(f.enabled, "dampening featured authors is on by the owner's request");
+        assert_eq!((f.last_factor, f.recovery, f.roles.clone()), (0.5, 0.5, None));
+        assert!(c.featured_path().ends_with("docs/ledger/featured.json") && c.featured_path().exists());
+        assert!(c.episodes_path().unwrap().ends_with("episodes"));
+        assert_eq!(c.restart_override, None);
         let o = &c.rank.outside;
         assert_eq!((o.min_member_actors, o.max_per_author, o.min_hops, o.top), (3, 2, 0, 300));
         assert_eq!(c.frontier.stop_share, 0.0, "the share stop is off; ranking stability stops the crawl");

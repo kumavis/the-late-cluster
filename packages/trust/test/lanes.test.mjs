@@ -63,6 +63,11 @@ function fakeAppView({ noUnauth = [O3] } = {}) {
 }
 
 const tsv = (head, rows) => [head.join('\t'), ...rows.map((r) => r.join('\t'))].join('\n') + '\n'
+/** trust rank's columns since the featured rule: rawScore and featuredFactor after score. */
+const featuredCols = (head, rows) => {
+  const i = head.indexOf('score') + 1
+  return [[...head.slice(0, i), 'rawScore', 'featuredFactor', ...head.slice(i)], rows.map((r) => [...r.slice(0, i), r[i - 1], '1', ...r.slice(i)])]
+}
 
 /** A scrape folder and a rank folder. */
 function fixtures() {
@@ -81,24 +86,24 @@ function fixtures() {
   writeFileSync(join(D, 'lanes', 'talk.json'), JSON.stringify({ format: 'late-cluster-lane/1', lane: 'talk', window: LABEL, rule: 'talk', skeletons: ['s-other00002', 's-digest0001'], entries: [{ rank: 1, id: 's-other00002', line: 'a', score: 2 }, { rank: 2, id: 's-digest0001', line: 'b', score: 1 }] }) + '\n')
   writeFileSync(join(D, 'lanes', 'talk.md'), '# Lane: talk\n\n1. a\n2. b\n')
   writeFileSync(join(R, 'rank.json'), JSON.stringify({ format: 'late-cluster-trust-rank/1', label: LABEL, window: { kind: 'range', start: '2026-11-27T00:00:00Z', end: '2026-12-04T00:00:00Z' }, seeds: [S, ACTOR], outside: { limits: { minMemberActors: 3, maxPerAuthor: 2, minHops: 0, top: 300 } } }))
-  writeFileSync(join(R, 'threads.tsv'), tsv(['rank', 'score', 'root', 'author', 'month', 'posts', 'actors', 'root_known', 'memberActors', 'authorHops'], [
+  writeFileSync(join(R, 'threads.tsv'), tsv(...featuredCols(['rank', 'score', 'root', 'author', 'month', 'posts', 'actors', 'root_known', 'memberActors', 'authorHops'], [
     ['1', '9.000000e-2', uri(M1, 'd1'), M1, '2026-11', '3', '12', '1', '8', '1'],
     ['2', '8.000000e-2', uri(M2, 'old'), M2, '2026-11', '1', '10', '1', '7', '1'],
     ['3', '7.000000e-2', uri(O3, 'x'), O3, '2026-11', '1', '9', '0', '6', '-'],
     ['4', '6.000000e-2', uri(O4, 'show'), O4, '2026-11', '1', '8', '0', '5', '2'],
     ['5', '5.000000e-2', uri(O5, 'l'), O5, '2026-11', '1', '7', '0', '4', '-'],
     ['6', '4.000000e-2', uri(O6, 'late'), O6, '2026-11', '1', '6', '0', '3', '-'],
-  ]))
-  writeFileSync(join(R, 'posts.tsv'), tsv(['rank', 'score', 'uri', 'author', 'month', 'actors', 'replies', 'quotes', 'reposts', 'likes', 'thread_root', 'text_known'], [
+  ])))
+  writeFileSync(join(R, 'posts.tsv'), tsv(...featuredCols(['rank', 'score', 'uri', 'author', 'month', 'actors', 'replies', 'quotes', 'reposts', 'likes', 'thread_root', 'text_known'], [
     ['1', '5.000000e-2', uri(M1, 'd1'), M1, '2026-11', '5', '1', '0', '1', '3', uri(M1, 'd1'), '1'],
-  ]))
-  writeFileSync(join(R, 'outside-threads.tsv'), tsv(['rank', 'score', 'root', 'author', 'month', 'posts', 'memberActors', 'authorHops', 'authorTrustRank', 'root_known'], [
+  ])))
+  writeFileSync(join(R, 'outside-threads.tsv'), tsv(...featuredCols(['rank', 'score', 'root', 'author', 'month', 'posts', 'memberActors', 'authorHops', 'authorTrustRank', 'root_known'], [
     ['1', '3.000000e-2', uri(O1, 'a'), O1, '2026-11', '1', '5', '2', '40', '1'],
     ['2', '2.000000e-2', uri(O2, 'a'), O2, '2026-11', '1', '4', '-', '-', '0'],
-  ]))
-  writeFileSync(join(R, 'outside.tsv'), tsv(['rank', 'score', 'uri', 'author', 'month', 'memberActors', 'replies', 'quotes', 'reposts', 'likes', 'thread_root', 'authorHops', 'authorTrustRank', 'text_known'], [
+  ])))
+  writeFileSync(join(R, 'outside.tsv'), tsv(...featuredCols(['rank', 'score', 'uri', 'author', 'month', 'memberActors', 'replies', 'quotes', 'reposts', 'likes', 'thread_root', 'authorHops', 'authorTrustRank', 'text_known'], [
     ['1', '3.000000e-2', uri(O1, 'a'), O1, '2026-11', '5', '1', '0', '1', '3', uri(O1, 'a'), '2', '40', '0'],
-  ]))
+  ])))
   return { root, D, R }
 }
 

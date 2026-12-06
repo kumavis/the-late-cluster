@@ -3,6 +3,7 @@
 
 use crate::config::{Config, default_path};
 use crate::extract::{self, Options as ExtractOptions};
+use crate::featured::FeaturedArgs;
 use crate::fetch::{self, FetchArgs, Http};
 use crate::ids::{AccountList, read_list};
 use crate::log::{Log, RepoRow};
@@ -26,8 +27,11 @@ trust: rank accounts by EigenTrust from the show's seed accounts (packages/trust
   trust rank     --dir data/trust/<label> --seeds <file> (--month 2026-03 | --since <date> --until <date> | --all-months)
                  [--top 1000] [--per-month 300] [--accounts 1000] [--max-per-author 0] [--followers <tsv>] [--label <name>]
                  [--members <membership.json>]   (also outside.tsv and outside-threads.tsv)
+                 [--featured-factor 0.5 | --no-featured] [--as-of-episode <id>]
 
   every command: [--exclude <file>]... [--config <trust.json>]
+  solve, frontier, crawl, rank: [--restart <a>] instead of solve.restart; lower reaches further from
+  the seeds; such vectors are kept apart under trust/restart-<a>/
   lists (--dids, --seeds, --exclude): a text file of DIDs, a JSON list, the scraper's
   membership.json (its seeds) or optout.json, or a comma-separated list
   --since for fetch, extract and crawl: YYYY, YYYY-MM-DD, a date-time, or <n>d (n days before
@@ -53,7 +57,7 @@ struct Args {
     flags: BTreeSet<String>,
 }
 
-const FLAGS: &[&str] = &["all-months", "per-seed", "help"];
+const FLAGS: &[&str] = &["all-months", "per-seed", "no-featured", "help"];
 
 impl Args {
     fn parse(raw: &[String], allowed: &[&str]) -> Result<Args> {
@@ -97,7 +101,14 @@ impl Args {
 
 fn load_config(a: &Args) -> Result<Config> {
     let p = a.one("config").map(PathBuf::from).unwrap_or_else(default_path);
-    Config::load(&p)
+    let mut cfg = Config::load(&p)?;
+    if let Some(r) = a.num::<f64>("restart")? {
+        if !(r > 0.0 && r < 1.0) {
+            return Err(usage(format!("--restart must be between 0 and 1, got {r}")));
+        }
+        cfg.set_restart(r)?;
+    }
+    Ok(cfg)
 }
 
 /// The opt-out list (always) and every `--exclude`.
@@ -162,7 +173,7 @@ fn cmd_fetch(raw: &[String]) -> Result<i32> {
 /// `frontier.stopShare` when that is set, the repo budget is spent, the rounds run out or
 /// nothing is left to fetch.
 fn cmd_crawl(raw: &[String]) -> Result<i32> {
-    let a = Args::parse(raw, &["dir", "seeds", "since", "max-repos", "max-rounds", "max-bytes", "top", "month"])?;
+    let a = Args::parse(raw, &["dir", "seeds", "since", "max-repos", "max-rounds", "max-bytes", "top", "month", "restart"])?;
     let cfg = load_config(&a)?;
     let seed_list = seeds(&a)?;
     let ex = exclusions(&cfg, &a)?;
@@ -176,6 +187,12 @@ fn cmd_crawl(raw: &[String]) -> Result<i32> {
         return Err(usage("--max-rounds must be at least 1"));
     }
     let mut log = Log::open(&label_dir(&a, "dir")?)?;
+    if let Some(r) = cfg.restart_override {
+        eprintln!(
+            "crawl: restart {r} in place of solve.restart; the round-by-round top list is kept in {}",
+            solve::top_list_path(&cfg, &log).display()
+        );
+    }
     let rt = runtime()?;
     let http = Arc::new(Http::new(&cfg)?);
     let stop = cfg.frontier.stop_share;
@@ -186,7 +203,7 @@ fn cmd_crawl(raw: &[String]) -> Result<i32> {
     let mut next: Vec<String> = seed_list.dids.clone();
     let mut why = format!("the {rounds} rounds ran out");
     // The previous round's top list: from this crawl's last round, or a crawl before it.
-    let mut prev = TopList::read(&log);
+    let mut prev = TopList::read(&cfg, &log);
     let mut prev_this_run = false;
     let mut stable = prev.as_ref().map(|p| p.stable).unwrap_or(0);
     eprintln!(
@@ -266,7 +283,7 @@ fn cmd_crawl(raw: &[String]) -> Result<i32> {
         };
         if new_data || prev.as_ref().is_none_or(|p| p.month != f.month.to_string()) {
             let t = TopList { month: f.month.to_string(), round, stable, dids: f.top.clone() };
-            t.write(&log)?;
+            t.write(&cfg, &log)?;
             prev = Some(t);
             prev_this_run = true;
         }
@@ -335,6 +352,10 @@ fn cmd_rank(raw: &[String]) -> Result<i32> {
             "followers",
             "label",
             "members",
+            "restart",
+            "featured-factor",
+            "no-featured",
+            "as-of-episode",
         ],
     )?;
     let cfg = load_config(&a)?;
@@ -367,7 +388,18 @@ fn cmd_rank(raw: &[String]) -> Result<i32> {
         followers,
         label: a.one("label").map(String::from),
         members: a.one("members").map(rank::read_members).transpose()?,
+        featured: FeaturedArgs {
+            off: a.flag("no-featured"),
+            last_factor: match a.num::<f64>("featured-factor")? {
+                Some(x) if !(0.0..=1.0).contains(&x) => return Err(usage(format!("--featured-factor must be between 0 and 1, got {x}"))),
+                x => x,
+            },
+            as_of_episode: a.one("as-of-episode").map(String::from),
+        },
     };
+    if args.featured.off && (args.featured.last_factor.is_some() || args.featured.as_of_episode.is_some()) {
+        return Err(usage("--no-featured goes alone: not with --featured-factor or --as-of-episode"));
+    }
     let started = std::time::Instant::now();
     let o = rank::run(&cfg, &log, &args)?;
     let list = |v: &[Month]| if v.is_empty() { "none".to_string() } else { v.iter().map(Month::to_string).collect::<Vec<_>>().join(" ") };
@@ -445,7 +477,7 @@ fn seeds(a: &Args) -> Result<AccountList> {
 }
 
 fn cmd_solve(raw: &[String]) -> Result<i32> {
-    let a = Args::parse(raw, &["dir", "seeds", "month", "all-months", "per-seed", "top"])?;
+    let a = Args::parse(raw, &["dir", "seeds", "month", "all-months", "per-seed", "top", "restart"])?;
     let cfg = load_config(&a)?;
     let log = Log::open_existing(&label_dir(&a, "dir")?)?;
     let months = match (a.one("month"), a.flag("all-months")) {
@@ -466,7 +498,7 @@ fn cmd_solve(raw: &[String]) -> Result<i32> {
 }
 
 fn cmd_frontier(raw: &[String]) -> Result<i32> {
-    let a = Args::parse(raw, &["dir", "seeds", "top", "month", "out"])?;
+    let a = Args::parse(raw, &["dir", "seeds", "top", "month", "out", "restart"])?;
     let cfg = load_config(&a)?;
     let log = Log::open_existing(&label_dir(&a, "dir")?)?;
     let month = a.one("month").map(|m| Month::parse(m).ok_or_else(|| usage(format!("--month: expected YYYY-MM, got {m}")))).transpose()?;
@@ -501,7 +533,7 @@ fn cmd_frontier(raw: &[String]) -> Result<i32> {
     );
     // Stability against the last crawl round's top list, when there is one. Read only.
     let c = &cfg.crawl;
-    match TopList::read(&log) {
+    match TopList::read(&cfg, &log) {
         Some(p) if p.month == f.month.to_string() => {
             let s = solve::stability(&p.dids, &f.top, c.stable_top);
             eprintln!(

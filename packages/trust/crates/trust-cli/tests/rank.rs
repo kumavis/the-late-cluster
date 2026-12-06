@@ -118,6 +118,11 @@ fn config_with(w: &World, name: &str, edit: impl FnOnce(&mut serde_json::Value))
             v["show"][k] = base.join(p).to_str().unwrap().into();
         }
     }
+    for k in ["path", "episodesPath"] {
+        if let Some(p) = v["rank"]["featured"][k].as_str() {
+            v["rank"]["featured"][k] = base.join(p).to_str().unwrap().into();
+        }
+    }
     edit(&mut v);
     let cfg = w.dir.join(name);
     std::fs::write(&cfg, v.to_string()).unwrap();
@@ -661,7 +666,10 @@ fn outside_is_deterministic_takes_a_did_list_and_is_absent_without_members() {
     assert!(!w.log.join("rank/c/outside.tsv").exists() && !w.log.join("rank/c/outside-threads.tsv").exists());
     assert!(meta(&w.log.join("rank/c")).get("outside").is_none());
     let head = std::fs::read_to_string(w.log.join("rank/c/threads.tsv")).unwrap();
-    assert!(head.starts_with("rank\tscore\troot\tauthor\tmonth\tposts\tactors\troot_known\n"), "threads.tsv as before");
+    assert!(
+        head.starts_with("rank\tscore\trawScore\tfeaturedFactor\troot\tauthor\tmonth\tposts\tactors\troot_known\n"),
+        "threads.tsv as before, with the featured columns"
+    );
     assert_eq!(std::fs::read(w.log.join("rank/c/posts.tsv")).unwrap(), first[3], "posts.tsv does not depend on --members");
 
     // --all-months ranks the outside month by month, as the main lists.
@@ -674,4 +682,323 @@ fn outside_is_deterministic_takes_a_did_list_and_is_absent_without_members() {
     std::fs::write(&bad, r#"{ "accounts": [] }"#).unwrap();
     let (code, _, err) = trust(&["rank", "--dir", w.l(), "--seeds", &w.seeds, "--month", "2026-03", "--members", bad.to_str().unwrap()]);
     assert_eq!(code, 1, "{err}");
+}
+
+// --- featured authors (`rank.featured`) and `--restart` ---------------------------------------
+
+/// A ledger in the world's folder: three aired episodes (e1, e2, e3, a fortnight apart), a draft
+/// between them, and a tracker. W was in e3 (k = 1), V last in e2 (k = 2), U counts only in e1
+/// (k = 3; its e3 appearance is marked not aired, and e-draft did not air), and the seed S was in
+/// e3 too: S writes nothing here, but acts on everything.
+fn ledger(w: &World, e3_date: &str) -> PathBuf {
+    let dir = w.dir.join("ledger");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (id, aired, date) in
+        [("e1", true, "2026-01-01"), ("e2", true, "2026-01-15"), ("e-draft", false, "2026-01-20"), ("e3", true, e3_date)]
+    {
+        std::fs::write(
+            dir.join(format!("{id}.json")),
+            serde_json::json!({ "id": id, "aired": aired, "date": date, "guests": [] }).to_string(),
+        )
+        .unwrap();
+    }
+    let ap = |e: &str, role: &str| serde_json::json!({ "episode": e, "date": "2026-01-01", "role": role });
+    let tracker = serde_json::json!({
+        W: { "handle": "w.example", "appearances": [ap("e3", "spoke")] },
+        V: { "handle": "v.example", "appearances": [ap("e1", "shown"), ap("e2", "spoke")] },
+        U: { "handle": "u.example", "appearances": [
+            ap("e1", "shown"),
+            ap("e-draft", "spoke"),
+            { "episode": "e3", "date": "2026-01-29", "role": "spoke", "aired": false },
+        ] },
+        S: { "handle": "s.example", "appearances": [ap("e3", "shown")] },
+    });
+    let p = dir.join("featured.json");
+    std::fs::write(&p, serde_json::to_string_pretty(&tracker).unwrap()).unwrap();
+    p
+}
+
+fn featured_config(w: &World, name: &str, tracker: &Path, edit: impl FnOnce(&mut serde_json::Value)) -> String {
+    let t = tracker.to_str().unwrap().to_string();
+    config_with(w, name, |v| {
+        v["rank"]["featured"]["path"] = t.into();
+        v["rank"]["featured"]["episodesPath"] = serde_json::Value::Null;
+        edit(v);
+    })
+}
+
+fn factor_of(rows: &Rows, key: &str, value: &str) -> (f64, f64, String) {
+    let r = find(rows, key, value).unwrap_or_else(|| panic!("{value} not listed"));
+    (r["score"].parse().unwrap(), r["rawScore"].parse().unwrap(), r["featuredFactor"].clone())
+}
+
+#[test]
+fn featured_authors_are_dampened_by_aired_episodes_since_and_their_actions_count_fully() {
+    let w = World::new("rank-featured");
+    let tracker = ledger(&w, "2026-01-29");
+    let cfg = featured_config(&w, "trust-f.json", &tracker, |_| {});
+    let base = [RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--exclude", &w.ex_x, "--config", &cfg];
+    w.rank(&[&base[..], &["--label", "f"]].concat());
+    let (feb, mar) = (w.t("2026-02"), w.t("2026-03"));
+    let dir = w.log.join("rank/f");
+    let posts = tsv(&dir.join("posts.tsv"));
+
+    // W: the latest aired episode, 0.5. S, featured too, still counts in full as an actor.
+    let (score, raw, f) = factor_of(&posts, "uri", &uri(W, "w1"));
+    close(&raw.to_string(), 2.0 * mar[S] + 3.0 * mar[U] + 3.0 * mar[V]);
+    assert_eq!(f, "0.5");
+    close(&score.to_string(), 0.5 * raw);
+    // V: last in e2, two aired episodes ago, 0.75. U: only e1 counts (e3 marked not aired,
+    // e-draft did not air), three ago, 0.875.
+    let (score, raw, f) = factor_of(&posts, "uri", &uri(V, "v1"));
+    close(&raw.to_string(), 2.0 * feb[S] + mar[U]);
+    assert_eq!(f, "0.75");
+    close(&score.to_string(), 0.75 * raw);
+    let (score, raw, f) = factor_of(&posts, "uri", &uri(U, "u1"));
+    close(&raw.to_string(), mar[S]); // S's like alone: a featured account's like counts in full
+    assert_eq!(f, "0.875");
+    close(&score.to_string(), 0.875 * raw);
+    // Ranked by the dampened score, ranks without a gap.
+    let scores: Vec<f64> = posts.iter().map(|r| r["score"].parse().unwrap()).collect();
+    assert!(scores.windows(2).all(|p| p[0] >= p[1]), "{scores:?}");
+    assert_eq!(posts.iter().map(|r| r["rank"].clone()).collect::<Vec<_>>(), (1..=posts.len()).map(|i| i.to_string()).collect::<Vec<_>>());
+
+    // Threads by their root author: w1's thread holds U's u1, and is W's.
+    let threads = tsv(&dir.join("threads.tsv"));
+    assert_eq!(factor_of(&threads, "root", &uri(W, "w1")).2, "0.5");
+    assert_eq!(factor_of(&threads, "root", &uri(V, "v1")).2, "0.75");
+
+    let m = meta(&dir);
+    let fm = &m["featured"];
+    assert_eq!(fm["enabled"], true);
+    assert_eq!(fm["airedEpisodes"], serde_json::json!(["e1", "e2", "e3"]));
+    assert_eq!(fm["accountsDampened"], 4, "W, V, U and S");
+    assert_eq!(
+        fm["byFactor"],
+        serde_json::json!([{ "k": 1, "factor": 0.5, "accounts": 2 }, { "k": 2, "factor": 0.75, "accounts": 1 }, { "k": 3, "factor": 0.875, "accounts": 1 }])
+    );
+    assert_eq!(fm["written"]["postsDampened"], 3);
+    assert!(!fm.to_string().contains("did:"), "counts only: {fm}");
+
+    // Trust is untouched: the same vectors are reused with the dampening on or off.
+    let (out, _) = w.rank(&[&base[..], &["--label", "off", "--no-featured"]].concat());
+    assert!(out.contains("solved for none"), "the ledger is not part of the trust key: {out}");
+    assert_eq!((w.t("2026-02"), w.t("2026-03")), (feb, mar));
+    let off = tsv(&w.log.join("rank/off/posts.tsv"));
+    let (score, raw, f) = factor_of(&off, "uri", &uri(W, "w1"));
+    assert_eq!((score, f.as_str()), (raw, "1"));
+    assert_eq!(meta(&w.log.join("rank/off"))["featured"], serde_json::json!({ "enabled": false, "why": "--no-featured" }));
+
+    // --featured-factor replaces lastFactor: 0.2, then 0.6, 0.8.
+    w.rank(&[&base[..], &["--label", "ff", "--featured-factor", "0.2"]].concat());
+    let ff = tsv(&w.log.join("rank/ff/posts.tsv"));
+    let fl = |u: &str| factor_of(&ff, "uri", u).2.parse::<f64>().unwrap();
+    close(&fl(&uri(W, "w1")).to_string(), 0.2);
+    close(&fl(&uri(V, "v1")).to_string(), 0.6);
+    close(&fl(&uri(U, "u1")).to_string(), 0.8);
+    assert_eq!(meta(&w.log.join("rank/ff"))["featured"]["lastFactorFrom"], "--featured-factor");
+
+    // Only some roles: with "spoke" alone, U's one counted appearance (shown) no longer counts.
+    let spoke = featured_config(&w, "trust-spoke.json", &tracker, |v| v["rank"]["featured"]["roles"] = serde_json::json!(["spoke"]));
+    w.rank(&[RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--exclude", &w.ex_x, "--config", &spoke, "--label", "spoke"]);
+    let sp = tsv(&w.log.join("rank/spoke/posts.tsv"));
+    assert_eq!(factor_of(&sp, "uri", &uri(U, "u1")).2, "1");
+    assert_eq!(factor_of(&sp, "uri", &uri(V, "v1")).2, "0.75");
+
+    // The config's switch.
+    let cfg_off = featured_config(&w, "trust-off.json", &tracker, |v| v["rank"]["featured"]["enabled"] = false.into());
+    w.rank(&[RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--exclude", &w.ex_x, "--config", &cfg_off, "--label", "cfg-off"]);
+    assert_eq!(factor_of(&tsv(&w.log.join("rank/cfg-off/posts.tsv")), "uri", &uri(W, "w1")).2, "1");
+}
+
+#[test]
+fn as_of_episode_and_the_windows_end_decide_which_episodes_have_aired() {
+    let w = World::new("rank-featured-asof");
+    let tracker = ledger(&w, "2026-01-29");
+    let cfg = featured_config(&w, "trust-f.json", &tracker, |_| {});
+    let base = [RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--exclude", &w.ex_x, "--config", &cfg];
+
+    // As if e2 were the latest: W's e3 has not happened, V is k = 1, U k = 2.
+    w.rank(&[&base[..], &["--label", "e2", "--as-of-episode", "e2"]].concat());
+    let posts = tsv(&w.log.join("rank/e2/posts.tsv"));
+    assert_eq!(factor_of(&posts, "uri", &uri(W, "w1")).2, "1");
+    assert_eq!(factor_of(&posts, "uri", &uri(V, "v1")).2, "0.5");
+    assert_eq!(factor_of(&posts, "uri", &uri(U, "u1")).2, "0.75");
+    let m = meta(&w.log.join("rank/e2"));
+    assert_eq!(m["featured"]["airedEpisodes"], serde_json::json!(["e1", "e2"]));
+    assert_eq!(m["featured"]["asOf"], serde_json::json!({ "episode": "e2" }));
+    // Re-run: byte-identical.
+    let first = std::fs::read(w.log.join("rank/e2/posts.tsv")).unwrap();
+    w.rank(&[&base[..], &["--label", "e2", "--as-of-episode", "e2"]].concat());
+    assert_eq!(std::fs::read(w.log.join("rank/e2/posts.tsv")).unwrap(), first);
+
+    // A draft, or an unknown id, is refused.
+    for bad in ["e-draft", "e9"] {
+        let (code, _, err) = trust(&[&["rank", "--dir", w.l(), "--seeds", &w.seeds], &base[..], &["--as-of-episode", bad]].concat());
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("--as-of-episode"), "{err}");
+    }
+    let (code, _, _) =
+        trust(&[&["rank", "--dir", w.l(), "--seeds", &w.seeds], &base[..], &["--no-featured", "--featured-factor", "0.3"]].concat());
+    assert_eq!(code, 2);
+    let (code, _, _) = trust(&[&["rank", "--dir", w.l(), "--seeds", &w.seeds], &base[..], &["--featured-factor", "1.5"]].concat());
+    assert_eq!(code, 2);
+
+    // An episode dated after the window's end has not aired yet as far as this window goes.
+    let tracker = ledger(&w, "2026-06-01");
+    let cfg = featured_config(&w, "trust-late.json", &tracker, |_| {});
+    w.rank(&[RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--exclude", &w.ex_x, "--config", &cfg, "--label", "late"]);
+    let posts = tsv(&w.log.join("rank/late/posts.tsv"));
+    assert_eq!(factor_of(&posts, "uri", &uri(W, "w1")).2, "1");
+    assert_eq!(factor_of(&posts, "uri", &uri(V, "v1")).2, "0.5");
+    let m = meta(&w.log.join("rank/late"));
+    assert_eq!(m["featured"]["airedEpisodes"], serde_json::json!(["e1", "e2"]));
+    assert_eq!(m["featured"]["asOf"]["time"], "2026-04-01T00:00:00Z");
+
+    // A missing tracker is an error while the dampening is on.
+    let gone = featured_config(&w, "trust-gone.json", &w.dir.join("nowhere/featured.json"), |_| {});
+    let (code, _, err) = trust(&["rank", "--dir", w.l(), "--seeds", &w.seeds, "--month", "2026-03", "--config", &gone]);
+    assert_eq!(code, 1);
+    assert!(err.contains("--no-featured"), "{err}");
+    let (code, _, err) = trust(&["rank", "--dir", w.l(), "--seeds", &w.seeds, "--month", "2026-03", "--config", &gone, "--no-featured"]);
+    assert_eq!(code, 0, "{err}");
+}
+
+/// Drop the two featured columns from a TSV.
+fn without_featured_columns(text: &str) -> String {
+    let mut lines = text.lines();
+    let head: Vec<&str> = lines.next().unwrap().split('\t').collect();
+    let keep: Vec<usize> = (0..head.len()).filter(|&i| head[i] != "rawScore" && head[i] != "featuredFactor").collect();
+    std::iter::once(head)
+        .chain(lines.map(|l| l.split('\t').collect()))
+        .map(|f: Vec<&str>| keep.iter().map(|&i| f[i]).collect::<Vec<_>>().join("\t") + "\n")
+        .collect()
+}
+
+#[test]
+fn off_gives_the_ranking_as_before_apart_from_the_new_columns() {
+    let w = World::new("rank-featured-off");
+    let tracker = ledger(&w, "2026-01-29");
+    let cfg = featured_config(&w, "trust-f.json", &tracker, |_| {});
+    let base = [RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--config", &cfg];
+    w.rank(&[&base[..], &["--label", "off", "--no-featured"]].concat());
+    w.rank(&[&base[..], &["--label", "on"]].concat());
+    let read = |label: &str, f: &str| std::fs::read_to_string(w.log.join(format!("rank/{label}/{f}"))).unwrap();
+
+    // Off: score is rawScore and the factor is 1 on every row; without the two columns the files
+    // are the ones this command wrote before them.
+    for f in ["posts.tsv", "threads.tsv"] {
+        for r in tsv(&w.log.join(format!("rank/off/{f}"))) {
+            assert_eq!((r["score"].as_str(), r["featuredFactor"].as_str()), (r["rawScore"].as_str(), "1"), "{f}");
+        }
+    }
+    assert!(
+        without_featured_columns(&read("off", "posts.tsv"))
+            .starts_with("rank\tscore\turi\tauthor\tmonth\tactors\treplies\tquotes\treposts\tlikes\tthread_root\ttext_known\n")
+    );
+    assert!(
+        without_featured_columns(&read("off", "threads.tsv")).starts_with("rank\tscore\troot\tauthor\tmonth\tposts\tactors\troot_known\n")
+    );
+    // A ledger that names nobody here gives the same lists as off.
+    let empty = w.dir.join("empty/featured.json");
+    std::fs::create_dir_all(empty.parent().unwrap()).unwrap();
+    std::fs::write(&empty, "{}").unwrap();
+    let cfg_empty = featured_config(&w, "trust-empty.json", &empty, |_| {});
+    w.rank(&[RANGE[0], RANGE[1], RANGE[2], RANGE[3], "--config", &cfg_empty, "--label", "empty"]);
+    for f in ["posts.tsv", "threads.tsv", "accounts.tsv", "hydrate.txt"] {
+        assert_eq!(read("empty", f), read("off", f), "{f}");
+    }
+    // On: accounts.tsv is the same (trust is untouched); the lists keep their rows, re-ranked.
+    assert_eq!(read("on", "accounts.tsv"), read("off", "accounts.tsv"));
+    let key = |label: &str, f: &str| {
+        let mut v: Vec<(String, String)> =
+            tsv(&w.log.join(format!("rank/{label}/{f}"))).iter().map(|r| (r["rank"].clone(), r["rawScore"].clone())).collect();
+        v.sort_by(|a, b| a.1.cmp(&b.1));
+        v.into_iter().map(|x| x.1).collect::<Vec<_>>()
+    };
+    assert_eq!(key("on", "posts.tsv"), key("off", "posts.tsv"), "the same raw scores");
+}
+
+#[test]
+fn the_outside_ranking_is_dampened_too() {
+    let w = outside_world("rank-outside-featured");
+    let dir = w.dir.join("ledger");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("e1.json"), r#"{ "id": "e1", "aired": true, "date": "2026-02-01" }"#).unwrap();
+    // O1 was on the show; so was M1, whose reply to o1a still counts in full.
+    let tracker = dir.join("featured.json");
+    std::fs::write(
+        &tracker,
+        serde_json::json!({
+            O1: { "handle": "o1.example", "appearances": [{ "episode": "e1", "date": "2026-02-01", "role": "spoke" }] },
+            M1: { "handle": "m1.example", "appearances": [{ "episode": "e1", "date": "2026-02-01", "role": "shown" }] },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let t = tracker.to_str().unwrap().to_string();
+    let cfg = outside_config(&w, "trust-of.json", |v| {
+        v["rank"]["featured"] = serde_json::json!({ "path": t, "episodesPath": null });
+    });
+    let m = members_arg(&w);
+    w.rank(&["--month", "2026-03", "--members", &m, "--config", &cfg, "--label", "of"]);
+    let mar = w.t("2026-03");
+    let d = w.log.join("rank/of");
+    let posts = tsv(&d.join("outside.tsv"));
+    let (score, raw, f) = factor_of(&posts, "uri", &uri(O1, "o1a"));
+    close(&raw.to_string(), 3.0 * mar[M1] + mar[M2] + mar[M3]);
+    assert_eq!(f, "0.5");
+    close(&score.to_string(), 0.5 * raw);
+    assert_eq!(factor_of(&posts, "uri", &uri(O2, "o2b")).2, "1");
+    let threads = tsv(&d.join("outside-threads.tsv"));
+    assert_eq!(factor_of(&threads, "root", &uri(O1, "o1a")).2, "0.5");
+    // M1's own thread in the main ranking is dampened as M1's.
+    assert_eq!(factor_of(&tsv(&d.join("threads.tsv")), "root", &uri(M1, "m1a")).2, "0.5");
+    let fm = &meta(&d)["featured"];
+    assert!(fm["written"]["outsidePostsDampened"].as_u64().unwrap() >= 1);
+    assert!(fm["written"]["outsideThreadsDampened"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn restart_overrides_are_kept_apart_from_the_default_vectors() {
+    let w = World::new("rank-restart");
+    let (out, _) = w.rank(&["--month", "2026-03"]);
+    assert!(out.contains("solved for 2026-03"), "{out}");
+    let bin = w.log.join("trust/2026-03.bin");
+    let default = std::fs::read(&bin).unwrap();
+    let key = std::fs::read(w.log.join("trust/2026-03.key")).unwrap();
+
+    let (out, _) = w.rank(&["--month", "2026-03", "--restart", "0.05"]);
+    assert!(out.contains("solved for 2026-03"), "{out}");
+    let other = w.log.join("trust/restart-0.05/2026-03.bin");
+    assert_ne!(std::fs::read(&other).unwrap(), default, "another restart, another vector");
+    assert_eq!(std::fs::read(&bin).unwrap(), default, "the default vector is not overwritten");
+    assert_eq!(std::fs::read(w.log.join("trust/2026-03.key")).unwrap(), key);
+    assert_ne!(std::fs::read(w.log.join("trust/restart-0.05/2026-03.key")).unwrap(), key, "the override is in the key");
+    let d = w.log.join("rank/2026-03-restart-0.05");
+    assert!(d.join("posts.tsv").exists(), "the default label says which restart");
+    let m = meta(&d);
+    assert_eq!(m["restart"], serde_json::json!({ "value": 0.05, "override": true, "vectors": "trust/restart-0.05" }));
+    assert_eq!(meta(&w.log.join("rank/2026-03"))["restart"]["override"], false);
+
+    // Both sets are reused afterwards; the config's own value is no override.
+    let (out, _) = w.rank(&["--month", "2026-03"]);
+    assert!(out.contains("solved for none, reused for 2026-03"), "{out}");
+    let (out, _) = w.rank(&["--month", "2026-03", "--restart", "0.05"]);
+    assert!(out.contains("solved for none, reused for 2026-03"), "{out}");
+    let (out, _) = w.rank(&["--month", "2026-03", "--restart", "0.15", "--label", "same"]);
+    assert!(out.contains("solved for none, reused for 2026-03"), "{out}");
+
+    // solve and frontier take it too; solve writes beside the override's vectors.
+    let (code, out, err) = trust(&["solve", "--dir", w.l(), "--seeds", &w.seeds, "--month", "2026-02", "--restart", "0.05"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("restart-0.05"), "{out}");
+    assert!(w.log.join("trust/restart-0.05/2026-02.bin").exists() && !w.log.join("trust/2026-02.bin").exists());
+    let (code, _, err) = trust(&["frontier", "--dir", w.l(), "--seeds", &w.seeds, "--restart", "0.05"]);
+    assert_eq!(code, 0, "{err}");
+    for cmd in ["solve", "frontier", "rank", "crawl"] {
+        let (code, _, err) = trust(&[cmd, "--dir", w.l(), "--seeds", &w.seeds, "--month", "2026-03", "--restart", "1.5"]);
+        assert_eq!(code, 2, "{cmd}: {err}");
+        assert!(err.contains("--restart must be between 0 and 1"), "{cmd}: {err}");
+    }
 }
