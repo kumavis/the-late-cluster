@@ -287,8 +287,8 @@ episode. `<seg>` is a segment id.
 | `npm run trust -- rank --dir data/trust/<label> --seeds <list> (--month 2026-03 \| --since <date> --until <date> \| --all-months) [--top 1000] [--per-month 300] [--max-per-author 0] [--followers <tsv>] [--members <membership.json>] [--featured-factor 0.5 \| --no-featured] [--as-of-episode <id>] [--skip-empty-episodes] [--featured-as-of window\|now] [--restart <a>]` | posts and threads acted on in the window, scored by the trust of who replied, quoted, reposted or liked (each account once, at its strongest action, never the author, never the show's own account), each action at its own month's trust; the show's posts and threads rooted on them left out and counted; at most `--max-per-author` threads per root author when set; solves a month whose vector is stale; writes `rank/<label>/` (`posts.tsv`, `threads.tsv`, `accounts.tsv`, `hydrate.txt`, `rank.json`), no post text. With `--members` (the scraper's `membership.json`, or DIDs one per line) also `outside.tsv` and `outside-threads.tsv`: posts and threads by accounts outside the cluster, scored by the cluster's actions alone, with the author's follow hops from the seeds and trust rank, under the `rank.outside.*` guards; `threads.tsv` gains `memberActors` and `authorHops`; counts only, never who acted. Authors the show featured recently are dampened (`rank.featured`, the owner's request of 6 December 2026): from `docs/ledger/featured.json`, with aired and the episodes' order read as the scraper's `ledger.js` reads them, an author last on in an aired episode k aired episodes ago has every post and thread they wrote scored times `1 − (1 − lastFactor) × recovery^(k−1)` (0.5, 0.75, 0.875, …), in both rankings, as authors only (their actions and the solve untouched); every list file carries `rawScore` and `featuredFactor` after `score`, and `rank.json`'s `featured` records the rule, the aired order used and counts by factor, never a DID; `--featured-factor` replaces `lastFactor`, `--no-featured` turns it off, `--as-of-episode` counts k as if that were the latest aired episode; the ledger is read as of `rank.featured.asOf` (`--featured-as-of` for one run): `window`, the default, as of the window's end, and with `--all-months` each month's own end (an episode that aired later dampens nobody in it; `rank.json`'s `featured.byMonth` gives each month's aired order and factors), or `now`, as it stands when the command runs (`TRUST_NOW` fixes the clock; recorded in `rank.json`), every aired episode counting in every month: the year look back's setting; `--as-of-episode` is refused beside `now`; `rank.featured.countEmptyEpisodes` (true) or `--skip-empty-episodes` (false for one run) decides whether an aired episode that featured nobody counts in k. The ledger is not in the trust key. With `--all-months` each month is ranked exactly as `--month` ranks it (the dampening, the author cap and the cut at `--per-month` within the month, the outside guards likewise), then the months go in one file ranked by score: `rank` is the place in the file, a last column `monthRank` the place in the month; `rank.json`'s counts are the sums and `byMonth` each month's own. `rank.json`'s `trustWindow` names the months whose trust window starts before the log does. With `--restart` the default label gains `-restart-<a>` |
 | `npm run trust:compare -- --digest <scrape folder> --rank data/trust/<label>/rank/<label> [--top 30] [--out <dir>]` | the scraper's digest and `trust rank` for the same window, side by side: accounts, stories, what each alone found, concentration; `compare.json` and `compare.md` under `data/` (private, never committed, no post text); refuses windows more than a day apart (Node builtins only) |
 | `node packages/trust/bin/seeds.mjs --from <scrape folder> [--out <file>]` | the seeds' DIDs, one per line, from the scraper's `membership.json` or `digest.json`, the opt-out list applied |
-| `npm run trust:lanes -- --digest <scrape folder> --rank <rank folder> [--top 40] [--outside-top 40] [--max-requests <n>] [--out <folder>] [--dry-run]` | the trust and outside lanes for researchers: the top threads of `threads.tsv` and `outside-threads.tsv`, each pointing at the digest's skeleton when it holds one, else fetched (`getPostThread`, the scraper's client, cache, budget and politeness, profiles read fresh) and built into an `x-…` skeleton by the scraper's own analysis and consent code, as the tagged lane builds an outside-cluster target; writes `lanes/trust.*`, `lanes/outside.*` and `trust/` (its own skeletons, index and by-post map) and leaves every other file in the folder as it was; `--dry-run` counts the requests and writes nothing. Written, not read by the pipeline: whether these lanes join it is the owner's decision |
-| `npm run trust:lanes -- --rank <rank folder made with --all-months> --out data/year/<label> [--per-month 30] [--outside-per-month 15] [--max-requests 2000] [--force] [--membership <membership.json>] [--about-show <file>]... [--names-from <scrape folder>]... [--from YYYY-MM] [--to YYYY-MM] [--profile-max-age-hours 24] [--dry-run]` | the year look back, with no digest: per month the top threads of the rank's `threads.tsv` and `outside-threads.tsv`, each fetched once (the scraper's client, politeness and generic User-Agent, a cache under the out folder, a request budget with profile checks kept back, resumable) and built into an `x-…` skeleton by the scraper's own analysis and consent code, analysed month by month; a thread in two months listed where it ranked highest and noted in the other; a thread with an account whose profile could not be read is not listed (fail closed); refused threads counted by reason, never listed; writes `skeletons/` (with `index.json`, `by-post.json`), `lanes/<month>.trust.*`, `lanes/<month>.outside.*` and `lanes/year.md` (and `year.json`): per month entries, refusals by reason, bytes, estimated tokens and the window. `--dry-run` gives the budget (thread fetches, profile batches, total) and a real run over `--max-requests` refuses to start without `--force`. Not part of the pipeline: whether these lanes join it is the owner's decision |
+| `npm run trust:lanes -- --digest <scrape folder> --rank <rank folder> [--top 40] [--outside-top 40] [--max-requests <n>] [--out <folder>] [--dry-run]` | the trust and outside lanes for researchers: the top threads of `threads.tsv` and `outside-threads.tsv`, each pointing at the digest's skeleton when it holds one, else fetched (`getPostThread`, the scraper's client, cache, budget and politeness, profiles read fresh) and built into an `x-…` skeleton by the scraper's own analysis and consent code, as the tagged lane builds an outside-cluster target; writes `lanes/trust.*`, `lanes/outside.*` and `trust/` (its own skeletons, index and by-post map) and leaves every other file in the folder as it was; `--dry-run` counts the requests and writes nothing. Run by the weekly pipeline's trust step at stage 1, and readable by hand the same way |
+| `npm run trust:lanes -- --rank <rank folder made with --all-months> --out data/year/<label> [--per-month 30] [--outside-per-month 15] [--max-requests 2000] [--force] [--membership <membership.json>] [--about-show <file>]... [--names-from <scrape folder>]... [--from YYYY-MM] [--to YYYY-MM] [--profile-max-age-hours 24] [--dry-run]` | the year look back, with no digest: per month the top threads of the rank's `threads.tsv` and `outside-threads.tsv`, each fetched once (the scraper's client, politeness and generic User-Agent, a cache under the out folder, a request budget with profile checks kept back, resumable) and built into an `x-…` skeleton by the scraper's own analysis and consent code, analysed month by month; a thread in two months listed where it ranked highest and noted in the other; a thread with an account whose profile could not be read is not listed (fail closed); refused threads counted by reason, never listed; writes `skeletons/` (with `index.json`, `by-post.json`), `lanes/<month>.trust.*`, `lanes/<month>.outside.*` and `lanes/year.md` (and `year.json`): per month entries, refusals by reason, bytes, estimated tokens and the window. `--dry-run` gives the budget (thread fetches, profile batches, total) and a real run over `--max-requests` refuses to start without `--force`. The research of the year window (`npm run produce -- --year <year>`), which runs it from a warm log when the folder is missing |
 | `npm run trust:size -- --digest <scrape folder or data/year/<label>> [--json]` | per lane in `lanes/`: entries, distinct skeletons, bytes of the lane's `.md` and of the skeletons it points at, and a token estimate (bytes / 4, labelled an estimate); totals for the current lanes, the trust lanes and the whole `skeletons/` folder; for a year look back folder, per month and for the year. Reads files only |
 | `npm run bot -- announce <ep> [--live]` | compose the announcement post; dry run unless `--live` |
 | `npm run bot -- post <ep> --video <file.mp4> --text-file <file> [--alt-file <file>] [--captions <file.vtt>] [--lang en] [--aspect <w>:<h>] [--upload-only] [--live]` | post the episode's video (no mention, no link), uploaded as a stream to the video service; `--upload-only` uploads and keeps the blob for a later post; dry run unless `--live` |
@@ -298,7 +298,8 @@ episode. `<seg>` is a segment id.
 | `npm run bot -- repost <post> [--live] [--undo]` | repost a post whose author is in `bluesky.repostAuthors`, or take the repost back; the dry run reads the post and prints the record; dry run unless `--live` |
 | `npm run bot -- dm send <handle-or-did> --file <path> [--live]` | send interview questions by direct message; dry run unless `--live` |
 | `npm run bot -- dm read <handle-or-did> [--limit 50] [--json]` | read that conversation; logs in, changes nothing |
-| `npm run produce -- --week 2026-W47 [--status \| --check <stage> [--task <id> \| --segment <seg>] \| --find "…" \| --from <stage> \| --rework <task> \| --exclude <id>] [--runner headless\|manual\|fixture] [--preview-only]` | drive one episode through the thirteen stages; headless (the default where `claude` is signed in) stops only at a failure or a send-back; `--check … --task` prints one task's lines; `--preview-only` never publishes |
+| `npm run produce -- --week 2026-W47 [--status \| --check <stage> [--task <id> \| --segment <seg>] \| --find "…" \| --from <stage> \| --rework <task> \| --exclude <id>] [--runner headless\|manual\|fixture] [--preview-only] [--no-trust]` | drive one episode through the thirteen stages; headless (the default where `claude` is signed in) stops only at a failure or a send-back; `--check … --task` prints one task's lines; `--preview-only` never publishes; `--no-trust` makes this run without the trust and outside lanes and says so in scope |
+| `npm run produce -- --year 2026 [--status \| --check <stage> [--task <id>] \| --find "…" \| --from <stage>] [--runner …]` | the year window: an episode `<n>-2026-year` whose scope audits `data/year/2026/` (made from a warm `data/trust/year/` log when missing, never crawled; else it stops with the runbook) and whose research is one researcher per month; it goes as far as the repetition gate on ideas and refuses every later stage, by name |
 | `node packages/writers-room/bin/end-to-end.mjs` | all thirteen stages with the real tools and prepared subagent outputs, then remove every trace |
 | `npm run terraform -- <args>` | run Terraform in `terraform/` with the token loaded from `.secrets` |
 | `npm test` | every package's tests (Node builtins only: no install, no browser) |
@@ -485,9 +486,9 @@ through the seeds' eyes, and sets that beside what the scraper found for the sam
   trust:size` shows the saving in bytes and estimated tokens. It composes the scraper's own code
   (its client, `PostStore`, `Consent`, `analyze`, `buildSkeletons`) and reimplements no rule. To
   leave the digest folder's files byte-identical it writes its skeletons, their index and the
-  lane hints for digest skeletons to `trust/`, and only new files to `lanes/`. **The lanes are
-  written but not part of the pipeline**: the writers' room does not read them until the owner
-  says so.
+  lane hints for digest skeletons to `trust/`, and only new files to `lanes/`. Since 7 December
+  2026 the weekly pipeline makes them at stage 1 and researches them at stage 2 (see "The weekly
+  pipeline").
 - **The year look back** (`trust:lanes` without `--digest`): the same lanes month by month from
   `trust rank --all-months` alone, for a year-end episode, because scraping a year (about 40,000
   requests and 1.5M posts) is what it avoids. Every thread is fetched and analysed apart, month by
@@ -498,7 +499,8 @@ through the seeds' eyes, and sets that beside what the scraper found for the sam
   own window (the author cap and the cut within the month); its featured dampening is as of each
   month's end by default, and the look back runs it with `--featured-as-of now`, so the show's
   guests are lowered in every month, not only after their episode. `year.md` names the months
-  whose trust window is shortened. Not part of the pipeline either.
+  whose trust window is shortened. It is the research of the year window, `npm run produce --
+  --year <year>`.
 - **The comparison** (`npm run trust:compare`, Node builtins only, in `npm test`): the digest
   against the trust ranking for one window, refused when the windows differ by more than a day.
   It applies the scraper's own `Consent` and opt-out list, drops what the digest marks redacted,
@@ -567,8 +569,8 @@ several subagents wrote independently with recorded arithmetic, applies the caps
 
 | # | stage | subagents (role), in waves | the tool |
 |---|---|---|---|
-| 1 | scope | 1 auditor | scrapes if there is no digest; coverage figures |
-| 2 | research | 1 researcher per lane, from the scraper's skeletons and lane slices; then 1 auditor screens | exact posts from the skeletons; the longlist, one file per kept card, `research/terms.md`; each segment the owner asked for as a one-line pointer in every lane's brief |
+| 1 | scope | 1 auditor | scrapes if there is no digest; coverage figures; the trust step (the trust and outside lanes, or why not) |
+| 2 | research | 1 researcher per lane, from the scraper's skeletons and lane slices, the trust and outside lanes among them when stage 1 made them; then 1 auditor screens | exact posts from the skeletons (the trust lanes' `trust/` included); the longlist, one file per kept card, `research/terms.md`; each segment the owner asked for as a one-line pointer in every lane's brief |
 | 3 | rank | 2 reviewers, interest only | reach and interest weighted; a pool of about fifteen, interview candidates ranked apart |
 | 4 | brainstorm | 2 or 3 writers, on the pool only | merges the ideas |
 | 5 | shortlist | 2 reviewers (best joke, synergy, variety); 1 reviewer proposes the experiment | the shortlist of four or five; the interview candidates in order |
@@ -602,10 +604,38 @@ The runner is remembered per run.
 **Roles.** `.claude/agents/`: `writer` and `reviewer` on the latest Fable; `researcher`, `auditor`,
 `sound-editor` and `builder` on the latest Opus; `viewer` on the cheapest current model, given
 frames and nothing else. A guard hook on every role (`packages/writers-room/bin/guard.mjs`, a
-tripwire, not a wall) fences the ledger, `docs/trials/`, `production/review/` and earlier episodes
-from writers, researchers, builders, sound editors and viewers, a digest's `private/` from all but
-auditors and its `reviewers/` from all but reviewers and auditors, and keeps the auditor's network
+tripwire, not a wall) fences the ledger, `docs/trials/`, `production/review/`, earlier episodes
+and the trust log (`data/trust/`) from writers, researchers, builders, sound editors and viewers,
+a digest's `private/` and any response cache under `data/` (`.cache/`) from all but auditors and a
+digest's `reviewers/` from all but reviewers and auditors, and keeps the auditor's network
 to `npm run sources` and `npm run media`. The repetition gate catches what slips through.
+
+**The trust step** (`src/trust.mjs`, the one module that knows the trust package's files and
+commands; settings in `config/pipeline.json` `trust`). After the scrape, scope refreshes the warm
+like graph in `data/trust/weekly/` (`trust.crawl`: a short refresh, never a crawl from nothing
+unless `coldStart`), runs `trust rank` for the digest's exact window with
+`--members <digest>/membership.json --max-per-author 2`, and runs `trust:lanes --digest`. It
+writes `production/scope/trust.json` (reused while the digest and settings are unchanged, so a
+resumed scope does not crawl again) and a "Trust lanes" section in `scope/coverage.md`: the
+unfetched share, the crawl and its stability, how many threads each lane shares with the digest
+and at what story ranks, and the refusals by reason. When it cannot make the lanes it records why
+and the run goes on: the switch off (`trust.enabled`, or `--no-trust`), cargo missing or older
+than `rustMin`, no log, a zero crawl budget, the network refusing. With `trust.enabled` false it
+runs and writes nothing, and the run is the run without trust, file for file (tested). The
+digest the gates read is then the scraper's plus the trust skeletons' posts, so a card, a lookup
+and a media fetch take them like any other source. `weekly-episode.yml` passes `--no-trust`: a
+runner keeps no like graph between runs.
+
+**The year window** (`--year <year>`). A year episode (`episode.json` `year`, no `week`) whose
+"digest" is `data/year/<year>/`, the trust package's year look back: its skeletons and the
+opt-out list, the window from `lanes/year.json`. Scope verifies the folder, or makes it from a
+warm `data/trust/year/` log (`trust rank --all-months`, then `trust:lanes`), or stops with the
+runbook; the auditor judges `lanes/year.md` by month (coverage, refusals, shortened windows,
+concentration). Research is one researcher per month, at most `trust.year.cardsPerMonth` cards
+each (6). Every stage after `trust.year.lastStage` (the repetition gate on ideas) is refused by
+name, before it starts: the standing segments, sources, plan and ledger are a week's, the consent
+refresh reads posts since the digest's window, and the later gates have only run on weekly
+episodes.
 
 **Gates** do not depend on a model's judgement. Among them: cards built from the scraper's skeletons,
 with every picture described and no marked post (a `tagged` card records who pointed and proposes
@@ -717,6 +747,13 @@ owner's choice, which is recorded in the DNA, not the constitution.
 - **The site URL is committed configuration, not environment.** Otherwise two people
   building the same episode would commit different pages and `verify` could not tell.
 - **Subagents make the episode; a person approves it.** See "The weekly pipeline".
+- **The trust lanes join the workflow (the owner's ruling, 7 December 2026).** The trust and
+  outside lanes are made at stage 1 for the digest's exact window and researched at stage 2, and
+  the year look back is the research of a year window. Trust orders where to look and promises
+  nobody a place; only-if-it's-interesting overrules every ranking. The step degrades rather than
+  breaks, so a machine without cargo or a warm log, and CI, make the episode as before. The
+  pipeline never starts a crawl from nothing, which is some fourteen gigabytes of downloads, unless the configuration
+  says so.
 
 ## Roadmap
 

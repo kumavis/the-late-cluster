@@ -16,8 +16,8 @@ import { loadLedger } from './ledger.mjs'
 import { checkSources } from './scraper.mjs'
 import { bibleSnapshot } from './dna.mjs'
 import { copyInherited } from './inherit.mjs'
-import { describePost, loadDigest, lookupPosts } from './digest.mjs'
-import { checkWeek, episodePaths, findEpisodeForWeek, formatEpisodeJson, ID_RE, listEpisodes, PKG, ProduceError, readJson, rel, weekSlug } from './repo.mjs'
+import { describePost, loadDigest, loadYearDigest, lookupPosts } from './digest.mjs'
+import { checkWeek, checkYear, episodePaths, findEpisodeForWeek, findEpisodeForYear, formatEpisodeJson, ID_RE, listEpisodes, PKG, ProduceError, readJson, rel, weekSlug, yearSlug } from './repo.mjs'
 import { loadState, newState, nextStage, resetFrom, saveState } from './state.mjs'
 import { STAGE_DEFS, STAGES, requestedPlanProblems } from './stages.mjs'
 import { makeTools } from './tools.mjs'
@@ -91,8 +91,7 @@ export const concerns = (task, line) => task.keys.some((k) => line.includes(k))
  * The slug for a week's episode: 2026-w47, or 2026-w47-2 when an episode or a ledger entry already
  * has that slug, so a second draft of the same week gets an id of its own (finding 32).
  */
-export function freshSlug(root, ledgerDir, week) {
-  const base = weekSlug(week)
+export function freshSlug(root, ledgerDir, week, base = weekSlug(week)) {
   const taken = new Set([...listEpisodes(root).map((e) => e.id), ...loadLedger(ledgerDir).entries.map((e) => e.id)].map((id) => ID_RE.exec(id)?.[2]).filter(Boolean))
   if (!taken.has(base)) return base
   for (let k = 2; ; k++) if (!taken.has(`${base}-${k}`)) return `${base}-${k}`
@@ -127,25 +126,31 @@ async function stageTasks(ctx, name) {
 export async function produce(o) {
   const print = o.print ?? console.log
   const root = resolve(o.root)
-  const week = checkWeek(o.week)
-  let found = findEpisodeForWeek(root, week)
+  // a run is named by its week, or, for the year-end episode, by its year (docs/WORKFLOW.md, "The year window")
+  const year = o.year ? checkYear(o.year) : null
+  const week = year ?? checkWeek(o.week)
+  const runArg = year ? `--year ${year}` : `--week ${week}`
+  let found = year ? findEpisodeForYear(root, year) : findEpisodeForWeek(root, week)
   let paths = found ? episodePaths(root, found.id) : null
   let state = paths ? loadState(paths.state) : null
   const settings = o.settings ? JSON.parse(JSON.stringify(readJson(resolve(o.settings)), (k, v) => (k === '$comment' ? undefined : v))) : state?.settings ?? null
   const { config, custom } = loadConfig({ limitsFile: o.limits, settings })
 
-  const digestDir = resolve(root, o.digest ?? state?.digest ?? join('data', 'weeks', week))
+  const digestDir = resolve(root, o.digest ?? state?.digest ?? (year ? join('data', 'year', year) : join('data', 'weeks', week)))
   const bibleDir = resolve(root, o.bible ?? state?.bible?.dir ?? join('docs', 'bible'))
   const ledgerDir = resolve(root, o.ledger ?? state?.ledger ?? config.ledger.dir)
 
   if (o.find) {
-    const d = loadDigest(digestDir, { optOutFile: join(root, 'packages/scraper/config/optout.json') })
+    // the digest as the gates see it: with the trust lanes' own skeletons when this run made them,
+    // and for a year run the year's skeletons
+    const optOutFile = join(root, 'packages/scraper/config/optout.json')
+    const d = found ? (await loadContext({ root, id: found.id, week, year, digestDir, config, tools: null, noTrust: Boolean(o.noTrust), ledgerDir, bibleDir })).digest : year ? loadYearDigest(digestDir, { optOutFile }) : loadDigest(digestDir, { optOutFile })
     const hits = lookupPosts(d, o.find)
     for (const p of hits) print(JSON.stringify(describePost(d, p)))
     print(`find: ${hits.length} post${hits.length === 1 ? '' : 's'}`)
     return hits.length ? 0 : 1
   }
-  if (o.status) return printStatus({ print, week, found, state, paths, root })
+  if (o.status) return printStatus({ print, week, runArg, found, state, paths, root })
 
   if (state) {
     state.runs = (state.runs ?? 0) + 1
@@ -155,13 +160,22 @@ export async function produce(o) {
   const logDir = () => (paths ? join(paths.work, 'logs', `run-${String(state?.runs ?? 0).padStart(3, '0')}`) : null)
   const getTools = () => (tools ??= makeTools({ root, logDir: logDir() }))
   const ctxFor = async () => {
-    const ctx = await loadContext({ root, id: paths.id, week, digestDir, config, limits: state?.limits && state.limits !== 'default' ? { ...config.limits, ...state.limits } : config.limits, tools: getTools(), network: Boolean(o.network), bibleDir, bibleSnapshot: state?.bible?.snapshot, ledgerDir, onlySegment: o.segment ?? null })
+    const ctx = await loadContext({ root, id: paths.id, week, year, digestDir, config, limits: state?.limits && state.limits !== 'default' ? { ...config.limits, ...state.limits } : config.limits, tools: getTools(), network: Boolean(o.network), bibleDir, bibleSnapshot: state?.bible?.snapshot, ledgerDir, onlySegment: o.segment ?? null, noTrust: Boolean(o.noTrust) })
     ctx.state = state
+    ctx.print = print
     return ctx
   }
 
+  // a year run goes as far as config trust.year.lastStage; past it, it refuses with what is missing
+  const yearLast = year ? STAGES.indexOf(config.trust?.year?.lastStage ?? 'repetition-ideas') : STAGES.length
+  const beyondYear = (s) => year && STAGES.indexOf(s) > yearLast
+  for (const s of [o.check, o.stage, o.from].filter(Boolean)) if (beyondYear(s)) {
+    for (const l of yearRefusal(year, s, STAGES[yearLast])) print(l)
+    return 1
+  }
+
   if (o.check) {
-    if (!found) throw new ProduceError(`no episode for ${week} yet; run npm run produce -- --week ${week}`)
+    if (!found) throw new ProduceError(`no episode for ${week} yet; run npm run produce -- ${runArg}`)
     const def = STAGE_DEFS[o.check]
     if (!def) throw new ProduceError(`--check takes one of ${STAGES.join(', ')}`, 2)
     const ctx = await ctxFor()
@@ -175,6 +189,27 @@ export async function produce(o) {
   const runner = o.runner ?? state?.runner ?? ((o.ready ?? headlessReady)({ command: config.headless.command }) ? 'headless' : 'manual')
 
   // before there is an episode: the digest (stage 1's scrape) and the scaffold
+  if (!found && year) {
+    // the year-end episode: no scrape (scraping a year is what the trust lanes avoid); stage 1 verifies
+    // or makes data/year/<year>/ and stops with the runbook when it cannot
+    const slug = freshSlug(root, ledgerDir, null, yearSlug(year))
+    const r = getTools().npm('episode:new', ['--title', `The year ${year}`, '--slug', slug])
+    const id = /^created (\S+)/m.exec(r.out)?.[1]
+    if (r.code !== 0 || !id) {
+      print(`scaffold FAIL (exit ${r.code}): ${r.out.trim().split('\n').slice(-1)[0] ?? ''}`)
+      return 1
+    }
+    const ep = episodePaths(root, id)
+    const meta = JSON.parse(readFileSync(ep.episodeJson, 'utf8'))
+    delete meta.week
+    meta.year = year
+    writeFileSync(ep.episodeJson, formatEpisodeJson(meta))
+    found = findEpisodeForYear(root, year)
+    paths = episodePaths(root, found.id)
+    state = Object.assign(newState({ week, episode: found.id, digest: rel(root, digestDir), limits: custom ?? 'default', runner }), { mode: 'year', year })
+    state.runs = 1
+    print(`scaffold ${found.id} (the year ${year}; its window is ${rel(root, digestDir)}/)`)
+  }
   if (!found) {
     if (!existsSync(join(digestDir, 'digest.json'))) {
       if (o.digest) throw new ProduceError(`no digest.json in ${o.digest}`)
@@ -201,6 +236,7 @@ export async function produce(o) {
   }
   if (!state) {
     state = newState({ week, episode: found.id, digest: rel(root, digestDir), limits: custom ?? 'default', runner })
+    if (year) Object.assign(state, { mode: 'year', year })
     state.runs = 1
   }
   state.runner = runner
@@ -294,12 +330,16 @@ export async function produce(o) {
   }
   save()
   if (!todo.length) {
-    print(`produce ${found.id}: done (npm run produce -- --week ${week} --from <stage> to redo one)`)
+    print(`produce ${found.id}: done (npm run produce -- ${runArg} --from <stage> to redo one)`)
     return 0
   }
 
   const run = makeRunner(runner, { fixture: o.fixture && resolve(o.fixture), root, config, print, state, spawn: o.spawn })
   for (const name of todo) {
+    if (beyondYear(name)) {
+      for (const l of yearRefusal(year, name, STAGES[yearLast])) print(l)
+      return 1
+    }
     print(`stage ${name} start`)
     const result = name === 'build' ? await buildStage({ ctxFor, tools: getTools(), paths, state, print }) : await runStage({ name, ctxFor, state, print, run, root, paths })
     state.stages[name] = { ...state.stages[name], ...result }
@@ -314,7 +354,7 @@ export async function produce(o) {
     }
     if (result.status !== 'done') {
       print(`stage ${name} FAIL${result.note ? `: ${result.note}` : ''}`)
-      printDecision({ print, week, name, result })
+      printDecision({ print, runArg, name, result })
       return 1
     }
     print(`stage ${name} done`)
@@ -324,12 +364,12 @@ export async function produce(o) {
 }
 
 /** what a project manager must decide when a run stops on a failure: short, and only the choices */
-function printDecision({ print, week, name, result }) {
+function printDecision({ print, runArg, name, result }) {
   const failing = (result.gates ?? []).filter((g) => !g.ok)
   const lines = failing.flatMap((g) => g.failures.map((f) => `${g.name}: ${f}`))
   print(`decide: ${name} stopped with ${lines.length || 'no gate'} failure${lines.length === 1 ? '' : 's'}${result.tasks?.length ? `; tasks in the failing wave: ${result.tasks.join(', ')}` : ''}.`)
   for (const l of lines.slice(0, 8)) print(`  ${l.length > 220 ? `${l.slice(0, 217)}…` : l}`)
-  if (lines.length > 8) print(`  … and ${lines.length - 8} more (npm run produce -- --week ${week} --status)`)
+  if (lines.length > 8) print(`  … and ${lines.length - 8} more (npm run produce -- ${runArg} --status)`)
   print(`  then: --rework <task> (a fresh brief with its own failures), --exclude <id> (at repetition-ideas or select), --from <stage>, or take it to the owner.`)
 }
 
@@ -374,7 +414,9 @@ async function runStage({ name, ctxFor, state, print, run, root, paths }) {
   const def = STAGE_DEFS[name]
   const st = state.stages[name]
   let ctx = await ctxFor()
-  if (def.prepare) await def.prepare(ctx)
+  // a tool step that cannot go on (a year run with no year lanes) stops the stage with what to do
+  const prep = def.prepare ? await def.prepare(ctx) : null
+  if (prep?.failed) return { status: 'failed', note: prep.failed, gates: [] }
   const all = []
   const feedbackFor = (t) => [...(st.data?.rework?.[t.id] ?? []), ...(t.wave === 0 || t.wave === undefined ? st.data?.feedback ?? [] : [])]
   for (const [w, wave] of def.waves.entries()) {
@@ -468,7 +510,23 @@ async function buildStage({ ctxFor, tools, paths, state, print }) {
   return { status: 'done', gates: brief(results) }
 }
 
-function printStatus({ print, week, found, state, paths }) {
+/**
+ * What a year run cannot do yet, said at the stage it stops (docs/WORKFLOW.md, "The year window").
+ * Every stage up to config trust.year.lastStage works from data/year/<year>/; this one does not.
+ */
+export function yearRefusal(year, stage, last) {
+  return [
+    `refused: a year run (--year ${year}) goes as far as ${last}; ${stage} is not built for a year yet.`,
+    '  What is missing, for a builder and the owner:',
+    "  - the standing segments (interview, Top Chicken, music) are weekly: a year has no interview or games lane, and Top Chicken's results come from a digest; which standing segments a year-end episode has is the owner's call;",
+    '  - sources.json, plan.json and the ledger entry carry a "week", and the write gate compares it with the run\'s;',
+    "  - the consent refresh at select and assembly and the live check at the build (npm run sources -- check) read posts since the digest's window ended; a year folder has no digest window, so they would read only the last seven days;",
+    '  - the cold-viewer test, npm run aired, npm run on-record and the pull request have run only on weekly episodes.',
+    `  The cards, the ranking, the shortlist, the experiment and the repetition gate on ideas are in episodes/<id>/production/; nothing is lost by stopping here.`,
+  ]
+}
+
+function printStatus({ print, week, runArg, found, state, paths }) {
   if (!found) {
     print(`status ${week}: no episode yet`)
     return 0
@@ -491,6 +549,6 @@ function printStatus({ print, week, found, state, paths }) {
   if (st?.waiting?.length) {
     print(`next: ${next}: spawn ${st.waiting.length} subagent${st.waiting.length === 1 ? '' : 's'}, each from its brief, then run produce again:`)
     for (const w of st.waiting) print(`  spawn ${w.role.padEnd(12)} ${w.task.padEnd(34)} brief ${w.brief}`)
-  } else print(next ? `next: ${next} (run npm run produce -- --week ${week})` : 'next: nothing (done)')
+  } else print(next ? `next: ${next} (run npm run produce -- ${runArg})` : 'next: nothing (done)')
   return 0
 }

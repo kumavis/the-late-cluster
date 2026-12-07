@@ -5,7 +5,9 @@
 // every episode's production/review/, earlier episodes, their builds, frames and previews, and git
 // history. A viewer may read only its own set of frames, and has no shell. The auditor may read all
 // of that, but reaches the network only through npm run sources and npm run media. Reviewers are not
-// fenced. The secrets file is refused for every role.
+// fenced. The secrets file is refused for every role. The trust log (data/trust/: who follows, replies to,
+// quotes, reposts and likes whom) is fenced from the same roles as the ledger, and a scrape's or a year
+// folder's response cache (.cache/: raw profiles, bios included) from everyone but auditors, like private/.
 //
 //   node packages/writers-room/bin/guard.mjs <role>     (hook input as JSON on stdin)
 //
@@ -22,6 +24,8 @@ const EP = /^\d{3}-[a-z0-9]+(?:-[a-z0-9]+)*$/
 export const GUARDED = ['writer', 'researcher', 'builder', 'sound-editor', 'viewer']
 const DIGEST_PRIVATE = /(^|\/)data\/(?:[^/]+\/)*private(\/|$)/
 const DIGEST_REVIEWERS = /(^|\/)data\/(?:[^/]+\/)*reviewers(\/|$)/
+const DATA_CACHE = /(^|\/)data\/(?:[^/]+\/)*\.cache(\/|$)/
+const TRUST_LOG = /^data\/trust(\/|$)/
 
 /** episodes in production: production/state.json with a stage not done (or LATE_CLUSTER_EPISODE) */
 export function currentEpisodes(root, env = process.env) {
@@ -47,7 +51,9 @@ function pathProblem(rel, role, current) {
   // a digest's private/ (bios, the bio review) is for auditors; its reviewers/ (stories about the show) for reviewers and auditors
   if (DIGEST_PRIVATE.test(p) && role !== 'auditor') return "a digest's private/ (bios) is for auditors only"
   if (DIGEST_REVIEWERS.test(p) && !['auditor', 'reviewer'].includes(role)) return "a digest's reviewers/ (posts about the show) is for reviewers and auditors"
+  if (DATA_CACHE.test(p) && role !== 'auditor') return "a scrape's or a year folder's .cache/ (raw profiles and bios) is for auditors only; look posts up with npm run lookup"
   if (!GUARDED.includes(role)) return null
+  if (TRUST_LOG.test(p)) return 'the trust log (data/trust/) records who follows, replies to, quotes, reposts and likes whom; only counts leave it, through the lanes'
   if (role === 'viewer' && !current.some((c) => p.startsWith(`shots/${c}/_cold/`))) return 'a viewer sees its frames and nothing else'
   if (p === 'docs/ledger' || p.startsWith('docs/ledger/')) return 'the ledger is for reviewers, auditors and the project manager'
   if (p === 'docs/trials' || p.startsWith('docs/trials/')) return 'the trials are for the owner, the project manager and reviewers'
@@ -88,10 +94,12 @@ export function check(input, { role, root, current }) {
     if (/(^|[\s'"=/])\.secrets\b/.test(cmd)) return 'secrets come only from the environment; never read .secrets'
     if (role !== 'auditor' && /(^|[\s'"=/])private\//.test(cmd) && /data\//.test(cmd)) return "a digest's private/ (bios) is for auditors only"
     if (!['auditor', 'reviewer'].includes(role) && /data\/\S*reviewers\//.test(cmd)) return "a digest's reviewers/ (posts about the show) is for reviewers and auditors"
+    if (role !== 'auditor' && /data\/\S*\.cache\//.test(cmd)) return "a scrape's or a year folder's .cache/ (raw profiles and bios) is for auditors only"
     if (role === 'auditor' && /\b(curl|wget|nc|ssh|scp|rsync)\b|https?:\/\//.test(cmd)) return 'the auditor reaches the network only through npm run sources and npm run media'
     if (!GUARDED.includes(role)) return null
     if (role === 'viewer') return 'a viewer has no shell: look at the frames and write your answer'
     if (/docs\/ledger/.test(cmd)) return 'the ledger is for reviewers, auditors and the project manager'
+    if (/(^|[\s'"=(/])data\/trust\b/.test(cmd)) return 'the trust log (data/trust/) records who reacted to whom; only counts leave it, through the lanes'
     if (/docs\/trials/.test(cmd)) return 'the trials are for the owner, the project manager and reviewers'
     if (/production\/review\b/.test(cmd)) return "production/review/ holds reviewers' and auditors' files"
     if (/dist\/episodes|(^|[\s'"])video\//.test(cmd)) return 'built episodes are what the show has already done'

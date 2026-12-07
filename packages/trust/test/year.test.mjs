@@ -219,7 +219,7 @@ test('year: two months, a thread in both listed once, every refusal reason count
   assert.match(toc, /\| 2026-01 \| 2026-01-01 to 2026-02-01 \| 1 of 6 \| 1 of 1 \| 1 \| excluded 1, consent 1, aboutShow 1, notFound 1 \|/)
   assert.match(toc, /\| 2026-02 \| 2026-02-01 to 2026-03-01 \| 1 of 4 \| 0 of 1 \| 1 \| excluded 1, unchecked 1, sameStory 1 \|/)
   assert.match(toc, /tokens \(estimate\)/)
-  assert.match(toc, /not part of the weekly pipeline/)
+  assert.match(toc, /the year-end episode's research \(the owner's ruling, 7 December 2026\)/)
   const m1 = y.months[0]
   const bytesOf = (...f) => f.reduce((n, p) => n + statSync(join(F.Y, p)).size, 0)
   assert.equal(m1.mdBytes, bytesOf('lanes/2026-01.trust.md', 'lanes/2026-01.outside.md'))

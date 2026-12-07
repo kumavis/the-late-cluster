@@ -9,7 +9,21 @@ builder or sound editor anything from `docs/ledger/`, `docs/trials/` or `product
 ```sh
 npm run produce -- --week 2026-W48            # headless where claude is signed in, else manual
 npm run produce -- --week 2026-W48 --status   # where it is
+npm run produce -- --year 2026                # the year window (see below)
 ```
+
+**The trust lanes.** Scope runs the trust step after the scrape. If `scope/coverage.md` ends with
+"The trust and outside lanes were not made for this window", the reason follows and the run goes
+on without them; that is not a stop. If the owner wants them and the reason is a missing log or
+cargo, a builder warms the log by hand (`packages/trust/README.md`), you delete
+`production/scope/trust.json` and run `--from scope`. A trust card is not a promise of a place:
+only-if-it's-interesting overrules every ranking.
+
+**The year window.** `--year 2026` scopes and researches the year from `data/year/2026/`. If scope
+fails with the runbook, the folder is missing and no warm log could make it: take the runbook to
+the owner, since the crawl is some fourteen gigabytes of downloads. The run goes as far as `repetition-ideas` and then
+refuses, by name, every later stage; that refusal is where the year episode stops for now, not a
+failure to work around.
 
 With the **headless** runner (the default where `claude auth status` says signed in) the tool briefs
 every task, runs each wave's tasks in parallel as their roles' subagents, combines, gates and moves
@@ -36,7 +50,8 @@ The run stops for three reasons, and prints what you must decide.
 - **`decide: <stage> sent the episode back to <route>`.** A reviewer or auditor sent it back. Read
   their file under `production/review/` yourself; run `produce` to go there. Only the file's
   `changes` reach the briefs. A `rescrape` means a builder changes the scraper's configuration and
-  rescrapes the same window into the same folder (keep its `.cache`).
+  rescrapes the same window into the same folder (keep its `.cache`). A `remake` from a year's
+  scope means the year folder is remade from the trust log by a builder, as its runbook says.
 - **A task failed to run** (headless: the CLI exited non-zero or hit its budget). Read its log, then
   run `produce` again, or `--rework` it.
 - **A line for the owner** (`fit.heard`, `select.fitted` or `assemble.fitted`: `for the owner: …`):

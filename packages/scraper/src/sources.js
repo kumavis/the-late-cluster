@@ -32,6 +32,7 @@ import { showDids } from './tagged.js'
 import { pronounsOf } from './pronouns.js'
 import { compileTopics, topicsOf } from './sensitivity.js'
 import { feedItemTime } from './api.js'
+import { extraSkeletonPosts } from './lookup.js'
 
 export const SOURCES_USAGE = `Usage: npm run sources -- check <path/to/sources.json> [--dir <digest folder>] [--out <file.md>] [--json]
 
@@ -311,6 +312,8 @@ export async function sources(argv, { repoRoot, env = process.env, fetchImpl = g
     const f = join(dir, 'posts.jsonl')
     if (existsSync(f)) for (const l of readFileSync(f, 'utf8').split('\n')) { if (!l) continue; try { const p = JSON.parse(l); digestPosts.set(p.uri, { text: p.text, redacted: !!p.redacted }) } catch { /* skip */ } }
   }
+  // the trust lanes' own skeletons beside the digest (trust/), and a year folder's: their stored text too
+  if (dir) for (const { post } of extraSkeletonPosts(dir)) if (!digestPosts.has(post.uri)) digestPosts.set(post.uri, { text: post.text, redacted: !!post.redacted })
   const cc = config.client
   const client = new XrpcClient({ host: cc.host, userAgent: env.SCRAPER_USER_AGENT || cc.userAgent || DEFAULT_USER_AGENT, concurrency: cc.concurrency, minIntervalMs: cc.minIntervalMs, maxRequests: a['max-requests'] ? Number(a['max-requests']) : 400, maxRetries: cc.maxRetries, backoffBaseMs: cc.backoffBaseMs, timeoutMs: cc.timeoutMs, cacheDir: null, fetchImpl, ...(sleep ? { sleep } : {}) })
   const r = await checkSources({ sources: src, digest, digestPosts, client, config, now })

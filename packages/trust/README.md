@@ -168,8 +168,17 @@ npm run trust:lanes -- --digest $W --rank data/trust/ep4/rank/<label> [--top 40]
 npm run trust:size -- --digest $W          # or --json
 ```
 
-The lanes are written beside the scraper's and are not part of the weekly pipeline: nothing in
-the writers' room reads them until the owner says so.
+The lanes are written beside the scraper's. Since the owner's ruling of 7 December 2026 they are
+part of the weekly pipeline. Stage 1's trust step (`packages/writers-room/src/trust.mjs`,
+settings in the `trust` block of `packages/writers-room/config/pipeline.json`) runs step 1, a
+short refresh of steps 2 and 3 (`trust.crawl`: 50 repos, two rounds), then steps 6 and 7 for the
+digest's exact window, against a warm log in `data/trust/weekly/`, with
+`--members <digest>/membership.json --max-per-author 2`. The trust and outside lanes then get a
+researcher each at stage 2. The step does not start a crawl from nothing unless
+`trust.crawl.coldStart` is true; run steps 1 to 3 by hand once, with `--dir data/trust/weekly`,
+to warm the log. When it cannot
+make the lanes (the switch off, cargo missing or older than 1.90, no log, the network refusing) it
+records why in the episode's `production/scope/trust.json` and the run goes on without them.
 
 Where the seeds are, exactly: `membership.json` `seeds[].did` (with `handle` and `reason`);
 `digest.json` `stats.cluster.seedList[].did`, and the members marked `seed: true`. In the default
@@ -310,8 +319,10 @@ The owner's real target (December 2026): a look back over a whole year for a yea
 No digest exists for a year, and scraping one (about 40,000 requests, 1.5M posts) is exactly what
 this avoids. `trust rank --all-months` already ranks every month from the trust log alone; the
 year mode of `trust:lanes` turns that into a short list per month, fetching only the threads it
-lists. **These lanes are not part of the pipeline**: nothing in the writers' room reads them until
-the owner says so.
+lists. Since the owner's ruling of 7 December 2026 these lanes are the research of the year-end
+episode: `npm run produce -- --year 2026` checks `data/year/2026/` (or makes it with steps 4 and 5
+from a warm `data/trust/year/` log; it never crawls) and gives each month to one researcher. The
+steps below are the runbook it prints when it cannot.
 
 On a machine that can reach Bluesky, from the repo root, in order:
 

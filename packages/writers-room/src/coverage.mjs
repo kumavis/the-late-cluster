@@ -16,7 +16,8 @@ const R = (ctx, abs) => ctx.paths.rel(abs)
  * builds by builder.
  */
 export function coverage(ctx) {
-  const d = ctx.digest
+  // the digest as scraped: the trust lanes' own skeletons are not part of what the scrape covered
+  const d = ctx.scrapeDigest ?? ctx.digest
   const cv = d.raw?.coverage ?? null
   const pct = (x) => (typeof x === 'number' && Number.isFinite(x) ? Math.round(100 * x) : null)
   // people are counted by DID, as the scraper does: a handle can change inside the window

@@ -37,7 +37,7 @@ export function task(ctx, stage, t) {
   const abs = (p) => (/^(episodes|docs|shots|data|packages|\.\.)\//.test(p) || p.startsWith('/') ? p : W(ctx, p))
   const writes = t.writes.map(abs)
   const keys = t.keys ?? [...new Set([...writes.map((w) => w.replace(`episodes/${ctx.id}/production/`, '').replace(`episodes/${ctx.id}/`, '')), t.segment, t.lane].filter(Boolean))]
-  return { stage, kind: stage, rules: [], reads: [], cards: [], ...t, writes, keys, check: `npm run produce -- --week ${ctx.week} --check ${stage} --task ${t.id}` }
+  return { stage, kind: stage, rules: [], reads: [], cards: [], ...t, writes, keys, check: `npm run produce -- ${ctx.runArg ?? `--week ${ctx.week}`} --check ${stage} --task ${t.id}` }
 }
 
 /** reviewers' verdict files of one gate: <dir>/<reviewer>-r<n>.json */

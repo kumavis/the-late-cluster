@@ -83,8 +83,10 @@ Three things cross from the ledger to the people who may not read it, and nothin
 
 Reviewers' and auditors' files live under `production/review/` and are fenced from every other
 role by the brief, the role's standing rules and the guard hook. So are `docs/ledger/`,
-`docs/trials/`, earlier episodes and their builds. The guard is a tripwire, not a wall; what
-catches a slip is the repetition gate.
+`docs/trials/`, earlier episodes and their builds, and the trust log in `data/trust/`, which
+holds every account's likes and follows and is read only through the lanes made from it. A
+response cache under `data/` is fenced from all but auditors, like a digest's `private/`. The
+guard is a tripwire, not a wall; what catches a slip is the repetition gate.
 
 ## Stages
 
@@ -106,8 +108,8 @@ own.
 
 | # | stage | done by | writes | blocks until |
 |---|---|---|---|---|
-| 1 | **scope** | tool, then 1 auditor | the digest in `data/`; `scope/coverage.md`; `review/scope.md` | the auditor agrees the scrape draws on the right community, widely enough |
-| 2 | **research** | tool builds card skeletons; researchers in parallel, one lane each; then 1 auditor screens | `research/cards/*.json`, `research/longlist.json`, `review/screen.json`, `research/terms.md` | every card is sourced, its media described, and it passes the constitution screen |
+| 1 | **scope** | tool (the scrape, then the trust step), then 1 auditor | the digest in `data/`; the trust and outside lanes beside it, when they can be made; `scope/coverage.md`, `scope/trust.json`; `review/scope.md` | the auditor agrees the scrape draws on the right community, widely enough, and has judged the trust lanes when there are any |
+| 2 | **research** | tool builds card skeletons; researchers in parallel, one lane each (the trust and outside lanes among them when stage 1 made them); then 1 auditor screens | `research/cards/*.json`, `research/longlist.json`, `review/screen.json`, `research/terms.md` | every card is sourced, its media described, and it passes the constitution screen |
 | 3 | **rank cards** | tool for reach; 2 reviewers for interest; tool combines | `rank/cards.json`, `rank/pool.md` | two reviewers have scored every kept card |
 | 4 | **brainstorm** | 2 or 3 writers in parallel, independently, on the pool only | `brainstorm/ideas.jsonl` | every pool card has ideas from at least two writers |
 | 5 | **shortlist** | 2 reviewers for best joke, synergy and variety; tool combines; then 1 reviewer proposes the experiment | `rank/scores.json`, `rank/shortlist.md`, `experiment.md` | the shortlist exists and the experiment has a measure |
@@ -138,6 +140,29 @@ it names one change to the scraper's configuration that fits the request budget.
 there: the project manager has a builder make the change and scrape again, and the run returns
 here.
 
+**The trust step.** After the scrape, a tool step adds two lanes from the trust package
+(`packages/trust`): **trust**, the threads the cluster's trust put first in the digest's exact
+window, and **outside**, threads by accounts outside the cluster that the cluster appreciated.
+It refreshes the like graph the trust crawl keeps in `data/trust/weekly/`, ranks the window with
+the digest's membership and at most two threads per author, and writes the lanes beside the
+digest (`lanes/trust.*`, `lanes/outside.*`, and skeletons of its own under `trust/`). The
+settings are the `trust` block of the pipeline's configuration.
+
+The step never breaks a run. When it cannot make the lanes it says why in
+`scope/coverage.md` and `scope/trust.json`, and research works from the scraper's lanes
+alone: when the switch is off (`trust.enabled`, or `--no-trust` for one run), when cargo is
+missing or older than the trust command needs, when there is no trust log and the
+configuration does not allow a crawl from nothing, or when the network refuses. A crawl from
+nothing is some fourteen gigabytes of downloads, so it is never started by a run unless `trust.crawl.coldStart`
+says so; the runbook is in `packages/trust/README.md`. CI runs with `--no-trust`, because a
+runner keeps no like graph between runs.
+
+When the lanes were made, the auditor also judges them, under their own heading: the share
+of trust that sits on accounts the crawl has not read, whether the crawl's top accounts held still
+between rounds, how many of each lane's threads the digest already held and at what story
+ranks, and how many the lanes left out, by reason. A lane that mostly repeats the digest's
+top stories is a weak lane, and saying so is a finding.
+
 **Seeds.** The community is carved out from seed accounts, and the seeds are whoever the
 show's own Bluesky account follows, read fresh on every run, together with a small list kept
 in the scraper's configuration. The owner widens or moves the area by following people from
@@ -164,6 +189,20 @@ promises nobody a place. A researcher chooses skeletons, merges those that are o
 and adds what a tool cannot: what happened in neutral words, what a picture or video shows
 (fetched by the tool for the researcher to look at), what could be shown working, what is not
 understood. A card contains no jokes. A video with no words can be a card.
+
+**The trust and outside lanes.** When stage 1 made them, these two lanes get a researcher each,
+like any other lane, and their skeletons are sources like the scraper's: the card gate, the
+lookup and the media tool read them the same way. Their briefs carry four rules. Trust orders
+where to look and promises nobody a place. Who reacted is never known or written: a lane gives
+only counts. For outside, the authors are not members and did not ask to be looked at, and are
+treated as the tagged lane treats a target outside the cluster. A card that also appears in
+another lane is written once, by the first lane that lists it, and the screen merges any
+duplicate as usual.
+
+**Only if it's interesting.** No ranking decides what goes on the show: not reach, not a tag,
+not trust. A ranking says where to look first. A story high in a lane that is not interesting
+is left out, and an interesting story low in one is carded. This is the constitution's test,
+and it overrules every order a tool puts things in.
 
 **Reach** stands in for "how many people saw it", which Bluesky does not publish. The scraper
 computes it per post and says so wherever it is shown.
@@ -361,6 +400,37 @@ before a door opens and after it), and the final reviewer marks a stretch that o
 motion as not measurable from stills rather than scoring it on them. A reviewer fills in the
 scorecard and writes the episode into the ledger. A send-back at any review is a valid
 result: it names the stage that can fix it, and the run returns there.
+
+## The year window
+
+A year-end episode looks back over a whole year, and no digest exists for one: scraping a year
+is the cost the trust package's year look back avoids. `npm run produce -- --year 2026` makes
+a year episode (`<n>-2026-year`) whose material is `data/year/2026/`, the year's trust and
+outside lanes month by month, with their skeletons.
+
+**Scope** checks that the folder is there and whole. When it is missing and a warm trust log is
+in `data/trust/year/`, the tool ranks every month and makes the lanes from it; it never starts a
+crawl. Otherwise it stops with the runbook (`packages/trust/README.md`, "The year look back"),
+and the run returns here once the folder exists. The auditor reads `lanes/year.md` and the
+tool's coverage table and judges the year by month: how many threads each month listed and
+considered, what was refused and why, which months rest on a shortened trust window, and how
+concentrated the year is (the ten most frequent authors' share, members against outsiders, the
+show's earlier guests, anyone holding three or more places). If the year cannot carry an
+episode, the auditor says what to remake.
+
+**Research** gives each month to one researcher. The researcher reads the month's two lane
+pages first, by a triage rule: the lane page is the index, and a skeleton is opened only to write
+a card from it. Each month gets at most six cards (`trust.year.cardsPerMonth`), a thread listed
+in two months is carded in the month that lists it, and the briefs carry the four rules of the
+weekly trust lanes. Counts and profiles are as of the fetch, not of the month. The auditor's
+screen follows as for a week.
+
+**Where it stops.** The later stages were built for a week: the standing segments, the sources
+and plan files, the ledger, and a consent refresh that reads posts since the digest's window.
+Until they are made to work from the year folder, a year run goes as far as the repetition gate
+on ideas and refuses every later stage by name, at `--from`, at `--check` and in the run itself.
+Nothing it has made is lost. The reading boundaries are a week's: researchers may read the year
+folder; the trust log stays fenced.
 
 ## After review: publishing and posting
 
