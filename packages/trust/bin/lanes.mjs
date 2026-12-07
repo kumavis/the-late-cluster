@@ -11,7 +11,9 @@
 // and built into a skeleton by the scraper's own code. Writes <out>/lanes/trust.*, outside.* and
 // <out>/trust/; changes nothing else. Without --digest it is the year look back ("The year look
 // back"): month by month from `trust rank --all-months` alone, every thread fetched, written to
-// <out>/skeletons/ and <out>/lanes/<month>.*, year.md. Not part of the weekly pipeline.
+// <out>/skeletons/ and <out>/lanes/<month>.*, year.md. The weekly lanes are read by stage 2 of the
+// weekly run, the year's by the year window (npm run produce -- --year <year>), since the owner's
+// ruling of 7 December 2026.
 // Exit 0 done, 1 refused or failed, 2 bad arguments.
 import { parseArgs } from 'node:util'
 import { resolve } from 'node:path'

@@ -46,6 +46,7 @@ npm run shoot -- <ep> <seg> <t>...     # frames to look at (Playwright)
 npm run build -- <ep> [--preview]      # dist/episodes/<id>/, or preview/<id>/ for a draft
 npm run verify && npm test             # what CI runs; neither needs an install
 npm run produce -- --week 2026-W47     # the whole weekly pipeline, stage by stage
+npm run produce -- --year 2026         # the year window: scope and research from data/year/2026
 ```
 
 ## Rules that are easy to break

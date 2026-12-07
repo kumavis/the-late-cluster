@@ -18,6 +18,8 @@ npm run produce -- --week 2026-W48 --find "pen plotter"              # a post as
 npm run produce -- --week 2026-W48 --rework stage.interview          # brief a task again with its own failures
 npm run produce -- --week 2026-W48 --exclude writer-2-4              # drop an idea (or a draft at select), recorded
 npm run produce -- --week 2026-W48 --from select                     # reset a stage and everything after it
+npm run produce -- --week 2026-W48 --no-trust                        # this run without the trust and outside lanes
+npm run produce -- --year 2026                                       # the year window, as far as the repetition gate on ideas
 node packages/writers-room/bin/end-to-end.mjs                        # all thirteen stages with the real tools, then clean up
 ```
 
@@ -86,8 +88,8 @@ Everything lands under `episodes/<id>/production/`; reviewers' and auditors' fil
 
 | # | stage | tasks (role) | the tool | blocks until |
 |---|---|---|---|---|
-| 1 | scope | `scope.auditor` | scrapes if there is no digest; coverage figures | `review/scope.md` has every section and its `## Verdict` says `proceed` (`rescrape: …` sends back to scope) |
-| 2 | research | `research.<lane>` (researcher, its brief carrying a one-line pointer with the owner's words for each requested segment), then `research.screen` (auditor) | cards' exact posts from the skeletons; `research/longlist.json`, `research/kept/<card>.json`, `research/terms.md` from `review/screen.json` | every card from real skeletons, media described, no marked post; a screen decision, merge, drops and terms for every card; each note (a bio line or a general remark, `src/consent.mjs`) has the exact words, where and to whom |
+| 1 | scope | `scope.auditor` | scrapes if there is no digest; coverage figures; the trust step (`scope/trust.json`) | `review/scope.md` has every section (and `## Trust lanes` when the lanes were made) and its `## Verdict` says `proceed` (`rescrape: …` sends back to scope; for a year, `remake: …`) |
+| 2 | research | `research.<lane>` (researcher, its brief carrying a one-line pointer with the owner's words for each requested segment; `research.trust` and `research.outside` when stage 1 made those lanes; for a year, `research.<month>`), then `research.screen` (auditor) | cards' exact posts from the skeletons; `research/longlist.json`, `research/kept/<card>.json`, `research/terms.md` from `review/screen.json` | every card from real skeletons, media described, no marked post; a screen decision, merge, drops and terms for every card; each note (a bio line or a general remark, `src/consent.mjs`) has the exact words, where and to whom |
 | 3 | rank | `rank.reviewer-<k>` | interest and reach weighted; a pool of `ranking.pool`, interview candidates apart | two reviewers' interest for every kept card |
 | 4 | brainstorm | `brainstorm.writer-<k>` (writer) | merges ideas | every pool card has ideas from two writers |
 | 5 | shortlist | `shortlist.reviewer-<k>`, then `shortlist.experiment` (reviewer) | best joke, synergy, variety; `rank/shortlist.json` with `interview` ranked apart | scores for every pool card; `experiment.md` with a measure |
@@ -146,6 +148,46 @@ checked against the lane file); a tagged card proposes nothing (no `proposal`, `
 empty, and the research gate says so in one line (`lane tagged (…): nothing in this window's
 slice, so no task`). A tag guides where the show looks and decides nothing else.
 
+## The trust and outside lanes
+
+`src/trust.mjs` is the one module that knows the trust package's files and commands, and
+`config/pipeline.json` `trust` holds its settings. At scope, after the scrape, `prepareTrustLanes`
+refreshes the warm like graph in `data/trust/weekly/` with a short crawl, ranks the digest's exact
+window (`trust rank --since --until --members <digest>/membership.json --max-per-author 2`) and
+runs `trust:lanes --digest`. It writes `production/scope/trust.json`, keyed by the digest and the
+settings so a resumed scope reuses it, and a "Trust lanes" section at the end of
+`scope/coverage.md`. When the lanes are made, the scope auditor's brief requires a `## Trust lanes`
+section judging them: the unfetched share, crawl stability, how many threads each lane shares with
+the digest and at what story ranks, and the refusals by reason.
+
+When it cannot make them it says why there and in the record, and the run goes on with the
+scraper's lanes: `trust.enabled` false (then nothing runs and nothing is written; a test holds the
+run identical, file for file, to one with no `trust` block), `--no-trust`, cargo missing or older
+than `rustMin` (`cargo --version` is the only probe), no log and `crawl.coldStart` false (the
+default), a zero crawl budget, a crawl that fetched nothing, a rank or lanes run that failed.
+
+When they were made, `trust` and `outside` join `researchLanes` after the configured lanes, each
+with `skipWhenEmpty`. Their skeletons (`trust/index.json`, `x-…`) are sources everywhere: the
+digest the gates read adds their posts (`ctx.digest`; `ctx.scrapeDigest` stays the scraper's,
+for coverage), `skeletonsFor` adds their index, and `npm run lookup` and `npm run media` read
+`trust/` beside a digest. Their briefs carry four sentences (`TRUST_RULE`, `REACTED_RULE`,
+`OUTSIDE_RULE`, `ONCE_RULE` in `src/stage/early.mjs`) and list the skeletons an earlier lane
+already lists, which that lane cards. The card gate refuses on a trust card a proposal field or
+any field that would name who reacted (`likedBy`, `reactedBy` and the like).
+
+## The year window
+
+`--year <year>` runs a year episode (`episode.json` `year`, no `week`; slug `<n>-<year>-year`) whose
+digest folder is `data/year/<year>/`, the trust package's year look back. `loadYearDigest` (in
+`src/digest.mjs`) reads its skeletons into the shape the gates read, with the opt-out list
+applied. Scope's `prepareYear` checks the folder; when it is missing it ranks every month and runs
+`trust:lanes` from a warm `data/trust/year/` log, and otherwise stops with the runbook. It writes
+`scope/year.json` and `scope/year-coverage.md` (by month: listed, considered, refused, shortened
+trust windows; and the year's concentration). The auditor answers `proceed` or `remake: …`.
+Research is `research.<month>` for each month with skeletons, at most `trust.year.cardsPerMonth`
+cards a month, gated. Every stage after `trust.year.lastStage` (`repetition-ideas`) is refused by
+name at `--from`, `--check`, `--stage` and in the run (`yearRefusal` in `src/pipeline.mjs`).
+
 ## Pronouns
 
 The scraper records each person's stated pronouns (its README, "Pronouns"); the pipeline carries
@@ -169,8 +211,9 @@ and a guest's own lines are exempt, and so is on-screen text that is a cited pos
 `.claude/agents/`: `writer`, `reviewer` on Fable; `researcher`, `auditor`, `sound-editor`, `builder` on
 Opus; `viewer` on the cheapest model. Each carries the guard hook,
 [`bin/guard.mjs`](bin/guard.mjs). It fences the ledger, `docs/trials/`, every episode's
-`production/review/`, earlier episodes, builds and git history from writers, researchers, builders,
-sound editors and viewers; a digest's `private/` (bios) from everyone but auditors and its
+`production/review/`, earlier episodes, builds, git history and the trust log (`data/trust/`) from
+writers, researchers, builders, sound editors and viewers; a digest's `private/` (bios) and any
+response cache under `data/` (`.cache/`) from everyone but auditors and its
 `reviewers/` from all but reviewers and auditors; it keeps a viewer to its own frames with no shell,
 and the auditor's network to `npm run sources` and `npm run media`. It reads paths and command text:
 a tripwire, not a wall. The headless runner adds Claude Code permission rules to the same effect.
@@ -186,7 +229,8 @@ scratch. `--settings <file>` merges a trial's settings over it (remembered; the 
 ## Workflows
 
 `.github/workflows/weekly-episode.yml` (manual dispatch only; the schedule stays commented out)
-scrapes, runs `produce --runner headless --preview-only`, uploads frames and `production/`, and on
+scrapes, runs `produce --runner headless --preview-only --no-trust` (a runner keeps no like graph
+between runs, so the trust lanes are made only where a warm log is kept), uploads frames and `production/`, and on
 success commits the episode, `docs/bible/` and `docs/ledger/` to `episode/<id>` and opens the pull
 request. It never deploys or announces.
 
@@ -196,9 +240,12 @@ Exercised: every gate with passing and failing fixtures; the combinations (rank,
 repetition with rounds, versions and pairs, selection with the caps); the reader against the real
 regenerated digest of 2026-W47; the guard and the permission rules for every role; the headless
 runner's command line, parallel waves and readiness check; the orchestrator through all thirteen
-stages on fixtures with fake tools (`test/pipeline.test.mjs`); and `bin/end-to-end.mjs`, which runs
+stages on fixtures with fake tools (`test/pipeline.test.mjs`); the trust step's every degrade path,
+the trust and outside lanes through research, and the year window to its refusal, on fixtures with
+a fake cargo (`test/trust.test.mjs`); and `bin/end-to-end.mjs`, which runs
 the thirteen stages with the real tools (the studio's fit, render, check, shoot, credits, thumbnail,
 preview build, verify, and the scraper's sources check) and the fixture runner.
 
 Not exercised: the headless runner against the live CLI on a real task (it was not signed in when
-this was built); a real week through all stages.
+this was built); a real week through all stages; the trust step against a real cargo, log and
+network; a real year folder.

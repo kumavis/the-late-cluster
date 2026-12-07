@@ -56,6 +56,48 @@
     "reviewers": 2,
     "minWritersPerCard": 2
   },
+  "trust": {
+    "$comment": "The trust and outside lanes in the pipeline (the owner's ruling, 7 December 2026; packages/trust/README.md). Weekly, stage 1's tool step prepares them for the digest's exact window after the scrape: refresh the warm trust log at data/trust/<label>/ (at most crawl.maxRepos repos, never starting a log unless crawl.coldStart), trust rank on the digest's window with --members and --max-per-author, then trust:lanes beside the digest. It degrades and never breaks: when this is off, cargo is missing or older than rustMin, the log is absent, the network refuses or a step fails, scope/coverage.md says the lanes were not made and why, and research runs on the scraper's lanes alone. With enabled false nothing is run or written and the weekly run is exactly what it was before; --no-trust turns it off for one run (weekly-episode.yml uses it). The year window (npm run produce -- --year 2026) reads data/year/<year>/ instead of a digest; see `year`.",
+    "enabled": true,
+    "label": "weekly",
+    "rustMin": "1.90",
+    "maxPerAuthor": 2,
+    "lanes": [
+      {
+        "id": "trust",
+        "title": "what the cluster's trust put first",
+        "skipWhenEmpty": true
+      },
+      {
+        "id": "outside",
+        "title": "what the cluster appreciated from outside it",
+        "skipWhenEmpty": true
+      }
+    ],
+    "tops": {
+      "$comment": "trust:lanes --top and --outside-top: how many threads of each ranking are considered for each lane. maxRequests is its AppView budget for threads the digest does not hold (null: the scraper's client.json, 900).",
+      "trust": 40,
+      "outside": 40,
+      "maxRequests": null
+    },
+    "crawl": {
+      "$comment": "The refresh of the warm log each run: trust crawl --max-repos maxRepos --max-rounds maxRounds --since since. 0 repos ranks the log as it stands. coldStart false: a missing log is never started from the pipeline (the first crawl is gigabytes; start it by hand, packages/trust/README.md, 'Running a window both ways', steps 1 to 3). Measured: about 22 MB downloaded per repo, so 50 is about a gigabyte.",
+      "maxRepos": 50,
+      "maxRounds": 2,
+      "since": "125d",
+      "coldStart": false
+    },
+    "year": {
+      "$comment": "The year window. The year's lanes live in data/year/<year>/ (lanes/year.md, <month>.trust.md, <month>.outside.md, skeletons/). Stage 1 verifies them, or makes them from the warm log at data/trust/<label>/ when it exists (trust rank --all-months, then trust:lanes in year mode), and otherwise stops with the runbook. cardsPerMonth: the most cards one month's researcher writes. perMonth, outsidePerMonth, rankPerMonth and maxRequests are the runbook's settings (packages/trust/README.md, 'The year look back'). lastStage: the last stage a year run can do today; the next refuses with what is missing.",
+      "label": "year",
+      "cardsPerMonth": 6,
+      "rankPerMonth": 50,
+      "perMonth": 30,
+      "outsidePerMonth": 15,
+      "maxRequests": 2000,
+      "lastStage": "repetition-ideas"
+    }
+  },
   "reach": {
     "$comment": "Reach stands in for how many people saw something, which Bluesky does not publish. One source: the scraper's own figure per post (digest post reach.score, weights in weightsFrom, the scraper's config). A card's reach is the sum over its posts; a post without the scraper's figure is scored from its counts with the same weights. Normalised by log against the week's largest card.",
     "weightsFrom": "packages/scraper/config/scoring.json"

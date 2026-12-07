@@ -25,12 +25,12 @@ export const READ_COMMANDS = ['cat', 'head', 'tail', 'less', 'more', 'grep', 'eg
  * read what"); `task.writes` decides what may be edited. `others` are the other episodes' ids,
  * `ledger` the ledger folder, `bible` the bible folder and `constitution` its constitution files.
  */
-export function permissions({ role, task, id, week, others = [], bible = 'docs/bible', ledger = 'docs/ledger', constitution = ['00-constitution.md', '09-real-people.md'] }) {
+export function permissions({ role, task, id, week, run = `--week ${week}`, others = [], bible = 'docs/bible', ledger = 'docs/ledger', constitution = ['00-constitution.md', '09-real-people.md'] }) {
   const ep = `episodes/${id}`
   const edit = (p) => `Edit(${p.endsWith('/') ? `${p}**` : p})`
   const viewer = role === 'viewer'
   const cold = viewer ? (task?.writes?.[0] ?? '').replace(/\/answer\.md$/, '') : null
-  const allow = viewer ? [`Read(${cold}/**)`, ...(task?.writes ?? []).map(edit)] : ['Read', 'Bash(ls)', 'Bash(ls *)', `Bash(npm run produce -- --week ${week} --check *)`, `Bash(npm run produce -- --week ${week} --find *)`, 'Bash(npm run lookup -- *)', ...(task?.writes ?? []).map(edit), ...(task?.alsoEdits ?? []).map((p) => edit(p.replace(/<[^>]+>/g, '*')))]
+  const allow = viewer ? [`Read(${cold}/**)`, ...(task?.writes ?? []).map(edit)] : ['Read', 'Bash(ls)', 'Bash(ls *)', `Bash(npm run produce -- ${run} --check *)`, `Bash(npm run produce -- ${run} --find *)`, 'Bash(npm run lookup -- *)', ...(task?.writes ?? []).map(edit), ...(task?.alsoEdits ?? []).map((p) => edit(p.replace(/<[^>]+>/g, '*')))]
   if (role === 'researcher') allow.push('Bash(npm run media -- *)')
   if (role === 'auditor') allow.push('Bash(npm run sources -- *)', 'Bash(npm run media -- *)', `Bash(npm run shoot -- ${id} *)`)
   if (role === 'sound-editor') allow.push(`Bash(npm run fit -- ${id} *)`, `Bash(npm run render -- ${id} *)`, `Bash(npm run voices -- ${id} *)`, `Bash(npm run voices -- ${id})`, `Bash(npm run voice-research -- ${id} *)`, 'Bash(bun packages/show/tools/analyze.ts voices *)')
@@ -68,18 +68,19 @@ export function permissions({ role, task, id, week, others = [], bible = 'docs/b
   if (GUARDED.includes(role)) {
     // writers, researchers, builders, sound editors and viewers never see what the show has already
     // done, nor the reviewers' and auditors' files (production/review/), nor the trials
-    deny.push(`Read(${ledger}/**)`, `Edit(${ledger}/**)`, 'Read(docs/trials/**)', 'Read(episodes/*/production/review/**)', ...others.flatMap((o) => [`Read(episodes/${o}/**)`, `Edit(episodes/${o}/**)`, `Read(shots/${o}/**)`, `Read(preview/${o}/**)`]), 'Read(dist/episodes/**)', 'Read(video/**)', ...READ_COMMANDS.flatMap((c) => [`Bash(${c})`, `Bash(${c} *)`]), 'Bash(ls -*R*)')
+    // and never the trust log: who follows, replies to, quotes, reposts and likes whom (only counts leave it)
+    deny.push(`Read(${ledger}/**)`, `Edit(${ledger}/**)`, 'Read(docs/trials/**)', 'Read(data/trust/**)', 'Read(episodes/*/production/review/**)', ...others.flatMap((o) => [`Read(episodes/${o}/**)`, `Edit(episodes/${o}/**)`, `Read(shots/${o}/**)`, `Read(preview/${o}/**)`]), 'Read(dist/episodes/**)', 'Read(video/**)', ...READ_COMMANDS.flatMap((c) => [`Bash(${c})`, `Bash(${c} *)`]), 'Bash(ls -*R*)')
   }
   // a digest's private/ (bios) is for auditors; its reviewers/ (posts about the show) for reviewers and auditors
-  if (role !== 'auditor') deny.push('Read(data/**/private/**)')
+  if (role !== 'auditor') deny.push('Read(data/**/private/**)', 'Read(data/**/.cache/**)')
   if (GUARDED.includes(role)) deny.push('Read(data/**/reviewers/**)')
   if (viewer) deny.push('Bash', 'Glob', 'Grep', 'Edit(episodes/**)', 'Read(episodes/**)', 'Read(docs/**)', 'Read(packages/**)')
   return { allow, deny }
 }
 
 /** the claude command line for one task (the brief goes on stdin) */
-export function claudeArgs({ role, task, id, week, others, bible, ledger, constitution, maxTurns, maxBudgetUsd, extra = [] }) {
-  const { allow, deny } = permissions({ role, task, id, week, others, bible, ledger, constitution })
+export function claudeArgs({ role, task, id, week, run, others, bible, ledger, constitution, maxTurns, maxBudgetUsd, extra = [] }) {
+  const { allow, deny } = permissions({ role, task, id, week, run, others, bible, ledger, constitution })
   return [
     '-p',
     '--agent', role,

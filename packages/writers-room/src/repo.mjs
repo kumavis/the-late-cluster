@@ -27,6 +27,25 @@ export function checkWeek(week) {
   return week
 }
 
+export const YEAR_RE = /^(20\d{2})$/
+
+/** the year-end episode's window: a calendar year, 2026 */
+export function checkYear(year) {
+  if (!YEAR_RE.test(String(year ?? ''))) throw new ProduceError(`not a year: ${JSON.stringify(year)} (want e.g. 2026)`, 2)
+  return String(year)
+}
+
+/** the slug a year's episode is scaffolded with: 2026 → 2026-year */
+export const yearSlug = (year) => `${checkYear(year)}-year`
+
+/** the year-end episode: the one whose episode.json has that `year` (and no week) */
+export function findEpisodeForYear(root, year) {
+  checkYear(year)
+  const hits = listEpisodes(root).filter((e) => String(e.meta.year ?? '') === String(year) && !e.meta.week)
+  if (hits.length > 1) throw new ProduceError(`the year ${year} is claimed by ${hits.map((h) => h.id).join(' and ')}; keep one`)
+  return hits[0] ?? null
+}
+
 /** the slug a week's episode is scaffolded with: 2026-W47 → 2026-w47 (its title comes from the pitch) */
 export const weekSlug = (week) => checkWeek(week).toLowerCase()
 

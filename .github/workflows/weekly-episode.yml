@@ -132,6 +132,13 @@ jobs:
           WEEK: ${{ steps.week.outputs.week }}
         run: npm run scrape -- --out "data/weeks/$WEEK"
 
+      # --no-trust: the trust and outside lanes (stage 1's trust step, docs/WORKFLOW.md) are made
+      # from a like graph that a crawl builds up over weeks in data/trust/, and this runner keeps
+      # nothing between runs. Without the flag the step would find no log and step aside anyway
+      # (trust.crawl.coldStart is false); the flag says so on purpose and keeps a change to that
+      # setting from starting a crawl from nothing here. Keeping the graph in the Actions cache,
+      # which drops an entry unused for seven days, would put it in GitHub's storage: the owner's
+      # call. Scope records why, and research works from the scraper's lanes.
       - name: Produce the episode
         id: produce
         env:
@@ -140,7 +147,7 @@ jobs:
           WEEK: ${{ steps.week.outputs.week }}
           PREVIEW_ONLY: ${{ inputs.preview_only }}
         run: |
-          set -- --week "$WEEK" --runner headless --network
+          set -- --week "$WEEK" --runner headless --network --no-trust
           if [ "$PREVIEW_ONLY" = "true" ]; then set -- "$@" --preview-only; fi
           npm run produce -- "$@"
 

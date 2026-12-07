@@ -484,7 +484,7 @@ export async function buildYear({ rankDir, out, perMonth = 30, outsidePerMonth =
     limits: { perMonth, outsidePerMonth, maxRequests }, cluster: clusterNote,
     trustWindow: tw ? { windowDays: tw.windowDays, logStarts: tw.logStarts ?? null, shortened: (tw.shortened ?? []).filter((x) => monthSet.has(x.month)) } : null,
     consent: { optOutListed: config.optOut.accounts.length, askedTheShow: asked.handles.length, aboutShowFilesRead: asked.read, namesFromFolders: namesFrom.length },
-    note: 'tokens are an estimate: bytes / 4, for each month\'s two lane .md files and the skeletons they point at; not part of the weekly pipeline',
+    note: 'tokens are an estimate: bytes / 4, for each month\'s two lane .md files and the skeletons they point at; read by the pipeline\'s year window (npm run produce -- --year <year>), not by the weekly run',
     months: toc,
     totals: {
       listed: toc.reduce((k, r) => k + r.lanes.trust.listed + r.lanes.outside.listed, 0),
@@ -542,7 +542,7 @@ export function renderYearToc(y) {
   const out = [
     `# The year look back: ${y.months[0]?.month ?? '?'} to ${y.months.at(-1)?.month ?? '?'}`,
     '',
-    'A table of contents for researchers: one trust lane and one outside lane per month, from trust rank --all-months alone, with no digest. Read the month\'s .md files; each opens with its rule. Tokens are an estimate (bytes / 4) of each month\'s two .md files plus the skeletons they point at. These lanes are not part of the weekly pipeline: nothing in the writers\' room reads them until the owner says so.',
+    'A table of contents for researchers: one trust lane and one outside lane per month, from trust rank --all-months alone, with no digest. Read the month\'s .md files; each opens with its rule. Tokens are an estimate (bytes / 4) of each month\'s two .md files plus the skeletons they point at. These lanes are the year-end episode\'s research (the owner\'s ruling, 7 December 2026): npm run produce -- --year <year> gives each month to one researcher, who reads that month\'s two pages first and opens only the skeletons it cards. The weekly run does not read them.',
     '',
     trustWindowText(y.trustWindow),
     '',

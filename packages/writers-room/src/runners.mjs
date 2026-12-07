@@ -98,7 +98,7 @@ export function makeRunner(name, { fixture, root, config, print, state, spawn, e
       const failures = []
       const one = async (t) => {
         const prompt = readFileSync(briefPath(t), 'utf8')
-        const args = claudeArgs({ role: t.role, task: t, id: ctx.id, week: ctx.week, others, bible: rel(root, ctx.bibleDir), ledger: rel(root, ctx.ledgerDir), constitution: config.constitution, maxTurns: c.maxTurns, maxBudgetUsd: c.maxBudgetUsd })
+        const args = claudeArgs({ role: t.role, task: t, id: ctx.id, week: ctx.week, run: ctx.runArg, others, bible: rel(root, ctx.bibleDir), ledger: rel(root, ctx.ledgerDir), constitution: config.constitution, maxTurns: c.maxTurns, maxBudgetUsd: c.maxBudgetUsd })
         const r = spawn ? spawn(c.command, args, { cwd: root, input: prompt, encoding: 'utf8', env }) : await runClaude(c.command, args, { cwd: root, input: prompt, env, timeoutMs: c.timeoutMinutes * 60 * 1000 })
         const code = r.status ?? r.code
         let out = null

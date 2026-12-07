@@ -7,7 +7,7 @@ import { readFileSync, existsSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
-import { allRecords, findByAddress, newestDigestDir } from './lookup.js'
+import { allRecords, findByAddress, isLookupFolder, isYearFolder, loadByPost, newestDigestDir, skeletonFile } from './lookup.js'
 import { DEFAULT_USER_AGENT } from './http.js'
 import { exclusionReasons } from './consent.js'
 
@@ -74,14 +74,15 @@ export async function media(argv, { roots = [], env = process.env, fetchImpl = g
   const addr = a.uri ?? a.url
   if (a.help || !addr) { write(MEDIA_USAGE); return a.help ? 0 : 2 }
   const dir = a.dir ? resolve(a.dir) : newestDigestDir(roots)
-  if (!dir || !existsSync(join(dir, 'digest.json'))) { write(`error: no digest found${dir ? ` in ${dir}` : ''}\n`); return 2 }
-  const digest = JSON.parse(readFileSync(join(dir, 'digest.json'), 'utf8'))
+  if (!isLookupFolder(dir)) { write(`error: no digest found${dir ? ` in ${dir}` : ''}\n`); return 2 }
+  // a digest folder, its trust lanes' own skeletons (trust/) included, or a year look back folder
+  const digest = isYearFolder(dir) ? {} : JSON.parse(readFileSync(join(dir, 'digest.json'), 'utf8'))
   const p = findByAddress(allRecords(dir, digest), addr)
   let skeleton = null
   try {
-    const byPost = JSON.parse(readFileSync(join(dir, 'skeletons', 'by-post.json'), 'utf8'))
-    const id = p && byPost[p.uri]
-    if (id) skeleton = JSON.parse(readFileSync(join(dir, 'skeletons', `${id}.json`), 'utf8'))
+    const id = p && loadByPost(dir)?.[p.uri]
+    const f = id && skeletonFile(dir, id)
+    if (f) skeleton = JSON.parse(readFileSync(f, 'utf8'))
   } catch { /* no skeletons: the post's own marks still apply */ }
   const why = refusal(p, { skeleton })
   if (why) { write(`refused: ${why}\n`); return 1 }

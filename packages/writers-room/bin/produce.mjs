@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // npm run produce -- --week 2026-W47 [options]
+// npm run produce -- --year 2026 [options]          the year-end episode (docs/WORKFLOW.md, "The year window")
 //
 // Drives one episode through the thirteen stages of docs/WORKFLOW.md, resuming from
 // episodes/<id>/production/state.json. The tool never calls a model: it writes a brief per subagent
@@ -23,6 +24,7 @@
 //   --settings <file>        JSON merged over the whole config (trial runs; remembered, and the PR says so)
 //   --preview-only           build a draft into preview/<id>/ and never publish (remembered)
 //   --network                check invented handles against the public Bluesky API
+//   --no-trust               make no trust lanes this run (stage 1 records why; weekly-episode.yml uses it)
 //
 // Stages: scope research rank brainstorm shortlist repetition-ideas draft fit select assemble stage build review.
 // Exit codes: 0 done, 1 waiting for subagents, failed or sent back, 2 bad arguments.
@@ -31,9 +33,9 @@ import { ProduceError, REPO } from '../src/repo.mjs'
 import { STAGES } from '../src/state.mjs'
 import { RUNNERS } from '../src/runners.mjs'
 
-const USAGE = 'usage: npm run produce -- --week 2026-W47 [--status | --check <stage> [--task id | --segment s] | --find "…" | --stage <s> | --from <s> | --rework <task> | --exclude <id>] [--runner headless|manual|fixture] [--fixture dir] [--digest dir] [--bible dir] [--ledger dir] [--limits file] [--preview-only] [--network]'
-const VALUE = new Set(['week', 'stage', 'from', 'check', 'task', 'segment', 'find', 'rework', 'exclude', 'runner', 'fixture', 'digest', 'limits', 'settings', 'bible', 'ledger', 'root'])
-const FLAG = new Set(['status', 'network', 'help', 'preview-only'])
+const USAGE = 'usage: npm run produce -- (--week 2026-W47 | --year 2026) [--status | --check <stage> [--task id | --segment s] | --find "…" | --stage <s> | --from <s> | --rework <task> | --exclude <id>] [--runner headless|manual|fixture] [--fixture dir] [--digest dir] [--bible dir] [--ledger dir] [--limits file] [--preview-only] [--network] [--no-trust]'
+const VALUE = new Set(['week', 'year', 'stage', 'from', 'check', 'task', 'segment', 'find', 'rework', 'exclude', 'runner', 'fixture', 'digest', 'limits', 'settings', 'bible', 'ledger', 'root'])
+const FLAG = new Set(['status', 'network', 'help', 'preview-only', 'no-trust'])
 
 export function parseArgs(argv) {
   const o = {}
@@ -49,7 +51,8 @@ export function parseArgs(argv) {
     } else throw new ProduceError(`unknown option --${k}; ${USAGE}`, 2)
   }
   if (o.help) return o
-  if (!o.week) throw new ProduceError(`--week is required; ${USAGE}`, 2)
+  if (!o.week && !o.year) throw new ProduceError(`--week is required (or --year for the year-end episode); ${USAGE}`, 2)
+  if (o.week && o.year) throw new ProduceError('use --week or --year, not both', 2)
   for (const k of ['stage', 'from']) if (o[k] && !STAGES.includes(o[k])) throw new ProduceError(`--${k} must be one of ${STAGES.join(', ')}`, 2)
   if ([o.status, o.stage, o.from, o.check, o.find].filter(Boolean).length > 1) throw new ProduceError('use one of --status, --stage, --from, --check, --find', 2)
   if (o.runner && !RUNNERS.includes(o.runner)) throw new ProduceError(`--runner must be one of ${RUNNERS.join(', ')}`, 2)

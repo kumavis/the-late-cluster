@@ -71,6 +71,80 @@ export function loadDigest(dir, { optOutFile } = {}) {
   return d
 }
 
+/**
+ * Add the posts of a skeleton folder to a digest, so every gate that looks a post up finds them
+ * exactly as the skeleton holds them: `trust/index.json` beside a weekly digest (the trust and
+ * outside lanes' skeletons, built by the scraper's own code apart from the digest), or
+ * `skeletons/index.json` in a year folder, which has no digest at all. A post the digest already
+ * holds is left as it is. `indexRel` is the index's path inside `dir`. Returns how many were added.
+ */
+export function addSkeletonPosts(d, dir, indexRel) {
+  const index = join(dir, indexRel)
+  if (!existsSync(index)) return 0
+  let rows
+  try {
+    const j = JSON.parse(readFileSync(index, 'utf8'))
+    rows = Array.isArray(j) ? j : j.skeletons ?? []
+  } catch (e) {
+    throw new ProduceError(`${index}: ${e.message}`)
+  }
+  let n = 0
+  for (const r of rows) {
+    if (!r?.id || r.excluded) continue
+    const f = join(dir, r.file ?? join(indexRel.split('/')[0], `${r.id}.json`))
+    if (!existsSync(f)) continue
+    let sk
+    try {
+      sk = JSON.parse(readFileSync(f, 'utf8'))
+    } catch {
+      continue
+    }
+    for (const p of [...(sk.context ?? []), ...(sk.posts ?? [])]) {
+      if (!p?.uri || d.posts.has(p.uri) || p.inStory) continue
+      const a = p.author ?? {}
+      addAccount(d, { handle: p.handle, did: a.did, displayName: a.displayName ?? p.displayName, followers: a.followers, small: a.small, member: typeof a.member === 'boolean' ? a.member : null, pronouns: a.pronouns, featuredPrevious: a.featuredPrevious, featuredEarlier: a.featuredEarlier, timesFeatured: a.timesFeatured })
+      addPost(d, { uri: p.uri, url: p.url, handle: p.handle, authorDid: a.did, displayName: a.displayName ?? p.displayName ?? null, text: p.text ?? '', counts: p.counts, reach: p.reach, time: p.time, reply: p.replyTo?.uri ? { parent: p.replyTo.uri, root: p.root ?? null } : null, links: p.links, smallAccount: a.small, sensitive: p.sensitive ?? null, consent: p.consent ?? null }, { id: r.id, outOfBounds: null })
+      n++
+    }
+  }
+  return n
+}
+
+/**
+ * A digest made from a year folder (data/year/<label>/, `trust:lanes` in year mode): no digest.json
+ * exists for a year, so the posts and accounts are the year's skeletons', the window is the year
+ * lanes' (lanes/year.json), and the opt-out list applies as always.
+ */
+export function loadYearDigest(dir, { optOutFile } = {}) {
+  const d = emptyDigest()
+  d.dir = dir
+  d.year = true
+  const y = join(dir, 'lanes', 'year.json')
+  if (existsSync(y)) {
+    try {
+      const j = JSON.parse(readFileSync(y, 'utf8'))
+      d.window = { label: j.rank?.label ?? null, kind: 'year', start: j.months?.[0]?.window?.start ?? j.rank?.start ?? null, end: j.months?.at(-1)?.window?.end ?? j.rank?.end ?? null }
+    } catch (e) {
+      throw new ProduceError(`${y}: ${e.message}`)
+    }
+  }
+  addSkeletonPosts(d, dir, 'skeletons/index.json')
+  if (optOutFile) readOptOut(d, optOutFile)
+  return d
+}
+
+function readOptOut(d, optOutFile) {
+  if (!existsSync(optOutFile)) return
+  try {
+    for (const a of JSON.parse(readFileSync(optOutFile, 'utf8')).accounts ?? []) {
+      const v = typeof a === 'string' ? a : a?.did ?? a?.handle
+      if (v) d.optedOut.add(normHandle(v))
+    }
+  } catch (e) {
+    throw new ProduceError(`${optOutFile}: ${e.message}`)
+  }
+}
+
 function addAccount(d, a) {
   const h = normHandle(a.handle)
   if (!h) return

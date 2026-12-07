@@ -15,7 +15,7 @@
 // Until the scraper writes skeletons, they are derived here from the digest's stories, with the same
 // shape, so the stages can run on any digest.
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { findPost } from './digest.mjs'
 
 const readJson = (f) => JSON.parse(readFileSync(f, 'utf8'))
@@ -92,26 +92,37 @@ function skeletonPost(d, p) {
 
 /**
  * The week's skeletons: { source: 'scraper' | 'digest', list: [{ id, lane, title, reach, posts }] }.
- * From the scraper's skeletons/ when present, else one per digest story.
+ * From the scraper's skeletons/ when present, else one per digest story. `also` names more
+ * indexes in the scraper's index shape inside the folder (the trust lanes' `trust/index.json`),
+ * whose rows join the list: their posts are read from their own files, never retyped.
  */
 const CACHE = new Map()
-export function loadSkeletons(digestDir, d) {
+export function loadSkeletons(digestDir, d, { also = [] } = {}) {
   const dir = join(digestDir, 'skeletons')
   const index = join(dir, 'index.json')
   if (existsSync(index)) {
     // the index is read once per digest; a skeleton's posts only when something asks for them (a
     // real week has thousands of skeletons)
-    const key = `${index}:${statSync(index).mtimeMs}`
+    const extra = also.map((x) => join(digestDir, x)).filter((f) => existsSync(f))
+    const key = [index, ...extra].map((f) => `${f}:${statSync(f).mtimeMs}`).join('|')
     if (CACHE.has(key)) return CACHE.get(key)
-    const j = readJson(index)
-    const rows = Array.isArray(j) ? j : j.skeletons ?? []
-    const list = rows.map((r) => {
-      let posts = null
-      const f = join(digestDir, r.file ?? join('skeletons', `${r.id}.json`))
-      const sk = { id: r.id, lane: r.lane ?? r.lanes?.[0] ?? null, lanes: r.lanes ?? null, title: r.headline ?? r.title ?? null, reach: r.reach?.score ?? r.reach ?? null, excluded: r.excluded === true }
-      Object.defineProperty(sk, 'posts', { enumerable: true, get: () => (posts ??= existsSync(f) ? (readJson(f).posts ?? []).map((p) => skeletonPost(d, p)) : (r.posts && Array.isArray(r.posts) ? r.posts.map((p) => skeletonPost(d, p)) : [])) })
-      return sk
-    })
+    const rowsOf = (f) => {
+      const j = readJson(f)
+      return Array.isArray(j) ? j : j.skeletons ?? []
+    }
+    const seen = new Set()
+    const list = []
+    for (const [f, rows] of [[index, rowsOf(index)], ...extra.map((x) => [x, rowsOf(x)])]) {
+      for (const r of rows) {
+        if (!r?.id || seen.has(r.id)) continue
+        seen.add(r.id)
+        let posts = null
+        const file = join(digestDir, r.file ?? join(f === index ? 'skeletons' : dirname(f).slice(digestDir.length + 1), `${r.id}.json`))
+        const sk = { id: r.id, lane: r.lane ?? r.lanes?.[0] ?? null, lanes: r.lanes ?? null, title: r.headline ?? r.title ?? null, reach: r.reach?.score ?? r.reach ?? null, excluded: r.excluded === true }
+        Object.defineProperty(sk, 'posts', { enumerable: true, get: () => (posts ??= existsSync(file) ? (readJson(file).posts ?? []).map((p) => skeletonPost(d, p)) : (r.posts && Array.isArray(r.posts) ? r.posts.map((p) => skeletonPost(d, p)) : [])) })
+        list.push(sk)
+      }
+    }
     const out = { source: 'scraper', list }
     CACHE.set(key, out)
     return out
@@ -119,6 +130,9 @@ export function loadSkeletons(digestDir, d) {
   const stories = d.raw?.stories ?? []
   return { source: 'digest', list: stories.filter((s) => s?.id && Array.isArray(s.posts)).map((s) => ({ id: s.id, lane: s.lane ?? null, lanes: null, title: s.title ?? null, reach: null, posts: s.posts.map((p) => skeletonPost(d, p)) })) }
 }
+
+/** the skeletons a run reads: the digest's, plus the trust lanes' own when this run made them */
+export const skeletonsFor = (ctx) => loadSkeletons(ctx.digestDir, ctx.digest, { also: ctx.mode !== 'year' && ctx.trustLanes ? ['trust/index.json'] : [] })
 
 /** the files of one lane's slice of the digest, those that exist (paths relative to digestDir) */
 export function laneFiles(digestDir, lane) {

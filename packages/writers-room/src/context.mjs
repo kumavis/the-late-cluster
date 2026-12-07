@@ -4,7 +4,8 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { emptyDigest, loadDigest, normHandle } from './digest.mjs'
+import { addSkeletonPosts, emptyDigest, loadDigest, loadYearDigest, normHandle } from './digest.mjs'
+import { TRUST_INDEX, trustLanesMade } from './trust.mjs'
 import { episodePaths, listEpisodes, readJson } from './repo.mjs'
 import { isExampleHost as exampleHost } from './scan.mjs'
 import { loadLedger } from './ledger.mjs'
@@ -35,13 +36,19 @@ export const isInvented = (entry) => !entry?.handle || exampleHost(castHandle(en
  * ctx for the gates. `digestDir` defaults to data/weeks/<week>/. The digest is loaded lazily and
  * cached on the returned object.
  */
-export async function loadContext({ root, id, week, digestDir, config, limits, tools, network = false, bibleDir, bibleSnapshot = null, ledgerDir, onlySegment = null }) {
+export async function loadContext({ root, id, week, year = null, digestDir, config, limits, tools, network = false, bibleDir, bibleSnapshot = null, ledgerDir, onlySegment = null, noTrust = false }) {
   const paths = episodePaths(root, id)
   const meta = readJson(paths.episodeJson)
   const ctx = {
     root,
     id,
-    week,
+    // a year run (npm run produce -- --year 2026) is named by its year; `week` is then the year's
+    // label, so a brief's "window" and a log line read the same either way
+    week: year ?? week,
+    mode: year ? 'year' : 'week',
+    year,
+    runArg: year ? `--year ${year}` : `--week ${week}`,
+    noTrust,
     paths,
     meta,
     config,
@@ -55,10 +62,26 @@ export async function loadContext({ root, id, week, digestDir, config, limits, t
     digestDir: digestDir ?? join(root, 'data', 'weeks', week),
     optOutFile: join(root, 'packages', 'scraper', 'config', 'optout.json'),
   }
+  // the scraper's digest as it was scraped (what the coverage figures are measured over), and the
+  // digest the gates read: the same, plus the trust lanes' own skeletons when this run made them,
+  // or, for a year run, the year's skeletons (no digest exists for a year)
+  let scraped = null
   let digest = null
+  Object.defineProperty(ctx, 'scrapeDigest', {
+    get() {
+      if (!scraped) scraped = existsSync(join(ctx.digestDir, 'digest.json')) ? loadDigest(ctx.digestDir, { optOutFile: ctx.optOutFile }) : Object.assign(emptyDigest(), { missing: true })
+      return scraped
+    },
+  })
+  Object.defineProperty(ctx, 'trustLanes', { get: () => trustLanesMade(ctx) })
   Object.defineProperty(ctx, 'digest', {
     get() {
-      if (!digest) digest = existsSync(join(ctx.digestDir, 'digest.json')) ? loadDigest(ctx.digestDir, { optOutFile: ctx.optOutFile }) : Object.assign(emptyDigest(), { missing: true })
+      if (digest) return digest
+      if (ctx.mode === 'year') digest = loadYearDigest(ctx.digestDir, { optOutFile: ctx.optOutFile })
+      else if (ctx.trustLanes) {
+        digest = existsSync(join(ctx.digestDir, 'digest.json')) ? loadDigest(ctx.digestDir, { optOutFile: ctx.optOutFile }) : Object.assign(emptyDigest(), { missing: true })
+        addSkeletonPosts(digest, ctx.digestDir, TRUST_INDEX)
+      } else digest = ctx.scrapeDigest
       return digest
     },
   })

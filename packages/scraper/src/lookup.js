@@ -14,7 +14,8 @@ export const LOOKUP_USAGE = `Usage: npm run lookup -- [--dir <digest folder>] <o
   --story <id>         a story's header and its posts (ids look like s-1a2b3c4d5e)
   --thread <uri or url>      a thread's posts in reply order, from its root
   --limit <n>          at most n records (default 20; a story or thread prints whole)
-  --dir <folder>       the digest folder (default: the newest under data/weeks or data/ranges)
+  --dir <folder>       the digest folder (default: the newest under data/weeks or data/ranges),
+                       or a year look back folder (data/year/<label>, which has no digest)
   --fields <a,b,...>   print only these fields of each record (any field of the full
                        record, plus "skeleton", the id of the story it is in)
   --full               print the full stored record instead of the compact one
@@ -25,6 +26,8 @@ replyTo and quote (addresses), media (kind and whether it has alt text), marks, 
 show are for reviewers only and are not printed (--about-show prints them). A record with
 "redacted": true had an excluded account's name replaced with [opted-out]: it is not verbatim
 and must not be quoted. Posts withheld for naming an excluded account are not in the digest.
+The trust lanes' own skeletons (<digest>/trust/, packages/trust/README.md) are looked up like the
+digest's, and so are a year look back folder's (skeletons/), built by this package's own code.
 `
 
 export function newestDigestDir(roots) {
@@ -74,7 +77,41 @@ export function loadPosts(dir) {
   return existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []
 }
 
-/** Every post record the digest holds: posts.jsonl, plus story context and quoted posts. */
+/** A year look back folder (trust:lanes without --digest): lanes/year.json and skeletons/, no digest.json. */
+export const isYearFolder = (dir) => !!dir && !existsSync(join(dir, 'digest.json')) && existsSync(join(dir, 'lanes', 'year.json')) && existsSync(join(dir, 'skeletons', 'index.json'))
+
+/** A folder these tools read: a digest folder, or a year look back folder. */
+export const isLookupFolder = (dir) => !!dir && (existsSync(join(dir, 'digest.json')) || isYearFolder(dir))
+
+/**
+ * The skeleton folders whose posts are not in posts.jsonl: the trust lanes' `trust/` beside a
+ * digest, and a year folder's `skeletons/`. Each as [folder name, index path].
+ */
+export function extraSkeletonFolders(dir) {
+  const out = []
+  if (existsSync(join(dir, 'trust', 'index.json'))) out.push('trust')
+  if (isYearFolder(dir)) out.push('skeletons')
+  return out
+}
+
+/** The posts (and context) of the extra skeleton folders, as their skeletons hold them, with the skeleton's id. */
+export function extraSkeletonPosts(dir) {
+  const out = []
+  for (const folder of extraSkeletonFolders(dir)) {
+    let index
+    try { index = JSON.parse(readFileSync(join(dir, folder, 'index.json'), 'utf8')) } catch { continue }
+    for (const r of index.skeletons ?? []) {
+      if (!r?.id || r.excluded) continue
+      const f = join(dir, r.file ?? join(folder, `${r.id}.json`))
+      let sk
+      try { sk = JSON.parse(readFileSync(f, 'utf8')) } catch { continue }
+      for (const p of [...(sk.context ?? []), ...(sk.posts ?? [])]) if (p?.uri && !p.inStory) out.push({ id: r.id, post: p })
+    }
+  }
+  return out
+}
+
+/** Every post record the digest holds: posts.jsonl, plus story context and quoted posts, plus the extra skeleton folders' posts. */
 export function allRecords(dir, digest) {
   const map = new Map()
   for (const p of loadPosts(dir)) map.set(p.uri, p)
@@ -82,6 +119,7 @@ export function allRecords(dir, digest) {
     for (const p of s.posts ?? []) if (!map.has(p.uri)) map.set(p.uri, p)
     for (const c of s.context ?? []) if (c?.uri && !map.has(c.uri)) map.set(c.uri, c)
   }
+  for (const { post } of extraSkeletonPosts(dir)) if (!map.has(post.uri)) map.set(post.uri, skeletonToRecord(post))
   return map
 }
 
@@ -118,15 +156,29 @@ export function threadOf(records, root) {
   return out
 }
 
-function loadByPost(dir) {
-  const f = join(dir, 'skeletons', 'by-post.json')
-  try { return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : null } catch { return null }
+/** post address -> skeleton id: the digest's skeletons/by-post.json, then the trust lanes' trust/by-post.json */
+export function loadByPost(dir) {
+  let out = null
+  for (const folder of ['skeletons', 'trust']) {
+    const f = join(dir, folder, 'by-post.json')
+    try { if (existsSync(f)) out = { ...JSON.parse(readFileSync(f, 'utf8')), ...(out ?? {}) } } catch { /* unreadable: skip */ }
+  }
+  return out
+}
+
+/** A skeleton's file: skeletons/<id>.json, else trust/<id>.json (the trust lanes' own). */
+export function skeletonFile(dir, id) {
+  for (const folder of ['skeletons', 'trust']) {
+    const f = join(dir, folder, `${id}.json`)
+    if (existsSync(f)) return f
+  }
+  return null
 }
 
 /** A skeleton post in the shape `compact` reads. */
-function skeletonToRecord(p) {
+export function skeletonToRecord(p) {
   return {
-    uri: p.uri, handle: p.author?.handle, authorDid: p.author?.did, pronouns: p.author?.pronouns ?? null, time: p.time, text: p.text, counts: p.counts,
+    uri: p.uri, url: p.url, handle: p.handle ?? p.author?.handle, authorDid: p.author?.did, pronouns: p.author?.pronouns ?? null, time: p.time, text: p.text, counts: p.counts,
     reply: p.replyTo ? (p.replyTo.hidden ? { hidden: true } : { parent: p.replyTo.uri }) : null,
     quote: p.quoted ? (p.quoted.state === 'removed' ? { state: 'removed' } : { uri: p.quoted.uri }) : null,
     media: p.media, sensitive: p.sensitive, consent: p.consent, repostNotes: p.repostNotes, redacted: p.redacted,
@@ -142,8 +194,8 @@ export function lookup(argv, { roots = [], write = (s) => process.stdout.write(s
   const queries = ['uri', 'url', 'text', 'author', 'story', 'thread'].filter((k) => a[k])
   if (a.help || queries.length !== 1) { write(LOOKUP_USAGE); return a.help ? 0 : 2 }
   const dir = a.dir ?? newestDigestDir(roots)
-  if (!dir || !existsSync(join(dir, 'digest.json'))) { write(`no digest found${dir ? ` in ${dir}` : ''}\n`); return 1 }
-  const digest = JSON.parse(readFileSync(join(dir, 'digest.json'), 'utf8'))
+  if (!isLookupFolder(dir)) { write(`no digest found${dir ? ` in ${dir}` : ''}\n`); return 1 }
+  const digest = isYearFolder(dir) ? {} : JSON.parse(readFileSync(join(dir, 'digest.json'), 'utf8'))
   const records = allRecords(dir, digest)
   if (!a['about-show']) for (const [k, p] of records) if (p.aboutShow) records.delete(k)
   const limit = Number(a.limit ?? 20)
@@ -182,8 +234,8 @@ export function lookup(argv, { roots = [], write = (s) => process.stdout.write(s
   }
   if (a.story) {
     // Every story with a member in it has a skeleton; read that first.
-    const f = join(dir, 'skeletons', `${a.story}.json`)
-    if (existsSync(f)) {
+    const f = skeletonFile(dir, a.story)
+    if (f) {
       const sk = JSON.parse(readFileSync(f, 'utf8'))
       const { posts, context, ...head } = sk
       emit({ story: a.full ? head : { id: head.id, rank: head.rank, kind: head.kind, headline: head.headline, lanes: head.lanes?.map((l) => l.lane), stats: head.stats, marks: head.marks, excluded: head.excluded } })
