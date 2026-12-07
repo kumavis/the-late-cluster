@@ -104,6 +104,10 @@ A real person's post cannot be reworded to suit the engine. Therefore:
 - Read the IPA the renderer prints for every line, then read the heard text.
 - **A respelling keeps the word's vowels and consonants.** The transcription's approval is not a
   listener's: `showw` was transcribed "show" and is said "shao".
+- **When a word will not come, respell its neighbour.** A word is often lost in how it runs into the
+  next one. Leave the stubborn word plain and change the word after it: a held consonant, a
+  doubled vowel. Constructed example: if "slugs" is heard as "slips" in "the slugs ate it", try
+  `the slugs aate it` before trying another spelling of "slugs".
 
 House respellings:
 
@@ -116,7 +120,7 @@ House respellings:
 | Eppy Glottis | `Ep-ee Glot-tiss` | |
 | chimera | `kai-meer-uh` | |
 | AI | `ay-eye` | |
-| joke | `djoke` | works sometimes; keep it off the punch |
+| joke | `joke` | `djoke` has been heard as a word the show cannot accept; leave it plain and respell the word after it (above) |
 | chicken | `chick-in` | still weak; the caption carries it |
 | that's / we're (stressed) | `that-is`, `wee-are` | when the contraction swallows the stress |
 

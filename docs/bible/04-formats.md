@@ -67,9 +67,10 @@ questions.
    (a new date, "a different day"), run them in the order they happened unless order makes no
    difference, and never let one answer appear to follow from another unless it really did. Stitching
    posts from unrelated conversations into one flowing exchange is exactly what R4 forbids.
-6. **Never sum up.** The talk-show host's most natural line, "So what you're saying is…", is the one
-   this show cannot say. Larry may react. He may not restate, paraphrase or summarise what the guest
-   thinks.
+6. **A summing-up is Larry's, and comes after.** Larry may react, and he may put what he heard in
+   his own words, as his reading. It never goes between a question and its answer (rule 4), and no
+   later answer is placed to seem to agree with it: "So what you're saying is…" followed by a real
+   post that sounds like a yes is a conversation that did not happen.
 
 *Illustration, constructed.* A member, `@plot-nine.example`, was asked by a neighbour: "is the gnome
 meant to be facing the shed?" and replied: "he's not guarding the beans. he's guarding the shed from
