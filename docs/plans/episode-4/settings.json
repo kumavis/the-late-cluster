@@ -1,0 +1,4 @@
+{
+  "$comment": "Episode 4's run settings, merged over packages/writers-room/config/pipeline.json with --settings (docs/plans/episode-4/README.md). The warm weekly trust log on the owner's Mac is data/trust/ep4/, not the default data/trust/weekly/, so the trust step reads that one. Nothing else changes.",
+  "trust": { "label": "ep4" }
+}

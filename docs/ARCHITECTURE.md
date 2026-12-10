@@ -39,6 +39,7 @@ the-late-cluster/
     voice-research.md        words the voices find hard (generated from packages/show/tools/data/voice-research.json)
     bible/                   the design bible
     ledger/                  what the show has done, by episode, and the featured tracker (reviewers only)
+    plans/                   the owner's plan for an episode not yet made, and how to start it
   reports/                   research reports that informed decisions here
   research_notes/            the sourced notes behind each report
   packages/

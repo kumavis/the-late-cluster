@@ -12,6 +12,11 @@ npm run produce -- --week 2026-W48 --status   # where it is
 npm run produce -- --year 2026                # the year window (see below)
 ```
 
+**The owner's direction.** When the owner has said what this episode should be as a whole, write
+it to `episodes/<id>/production/owner-direction.md` before research starts (scaffold the episode
+first with `npm run episode:new -- --title "..." --week <w>`; `produce` then uses that episode).
+Every researcher, reviewer and writer brief carries it. A plan in `docs/plans/` may have it ready.
+
 **The trust lanes.** Scope runs the trust step after the scrape. If `scope/coverage.md` ends with
 "The trust and outside lanes were not made for this window", the reason follows and the run goes
 on without them; that is not a stop. If the owner wants them and the reason is a missing log or

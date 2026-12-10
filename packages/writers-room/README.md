@@ -113,6 +113,14 @@ the terms of use of its cards from `research/terms.md`; on a later round, what t
 for; on a rework, its own failures. A brief that would name a missing file stops the run. A viewer's
 brief says only that these are stills and where to write.
 
+## The owner's direction
+
+`production/owner-direction.md`, when the project manager has written it, goes into every brief
+for a researcher, a reviewer or a writer, under "The owner's direction for this episode", after
+the task (`ownerDirection` in `src/briefs.mjs`; the file's first heading is dropped). Builders,
+sound editors, auditors and viewers do not get it. It changes no gate. An episode without the
+file is briefed exactly as before.
+
 ## Segments the owner asks for
 
 The project manager records them by hand in `production/owner-requests.json` (`src/requests.mjs`):
