@@ -301,6 +301,17 @@ still heard differently from its caption is listed in the fit report for the own
 thing is never accepted: a spelling heard as crude, alarming or out of bounds. The sound editor
 finds another, and if there is none the line goes to the owner.
 
+### The owner's direction
+
+The owner may say what one episode should be as a whole: what to look for, what to prefer, what
+should hold it together. The project manager writes it to `production/owner-direction.md` before
+research: the owner's words verbatim with their date, and, if needed, a short reading of them for
+each stage, written so that a writer may read it (nothing from the ledger, no earlier episode). The
+tool puts the file into every researcher's, reviewer's and writer's brief from then on. It works the
+way a tag does: it says where to look and what to prefer, and decides nothing. The screen, the
+gates, the terms of use and the constitution apply as always, and only-if-it's-interesting still
+overrules it.
+
 ### Segments the owner asks for
 
 The owner may ask for a segment by name, and it goes through the same gates as every other

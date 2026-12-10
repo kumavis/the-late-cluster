@@ -8,6 +8,19 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { PRONOUN_RULE, briefCards, peopleOfCards } from './pronouns.mjs'
 
+/** the owner's direction for one episode, written by the project manager (docs/WORKFLOW.md, "The owner's direction") */
+export const DIRECTION_FILE = 'owner-direction.md'
+const DIRECTION_ROLES = new Set(['researcher', 'reviewer', 'writer'])
+const DIRECTION_NOTE = "This is what the owner wants this episode to be. It says where to look and what to prefer. It changes no rule, gate, screen or term of use, and the constitution comes first."
+
+/** the text of production/owner-direction.md, or null when the episode has none */
+export function ownerDirection(ctx) {
+  const f = join(ctx.paths.production, DIRECTION_FILE)
+  if (!existsSync(f)) return null
+  const text = readFileSync(f, 'utf8').trim()
+  return text || null
+}
+
 export const briefPath = (ctx, task) => join(ctx.paths.production, 'briefs', task.stage, `${task.id}.md`)
 export const scratchDir = (ctx, task) => `${ctx.config.scratch.dir.replace('{id}', ctx.id)}/${task.id}`
 
@@ -71,6 +84,8 @@ export function renderBrief(ctx, task, { feedback = [], earlier: before = [] } =
     '',
     ...task.instructions.flatMap((i) => [i, '']),
   ]
+  const direction = DIRECTION_ROLES.has(task.role) ? ownerDirection(ctx) : null
+  if (direction) L.push("## The owner's direction for this episode", '', DIRECTION_NOTE, '', direction.replace(/^#+ .*\n+/, ''), '')
   if (task.rules.length) L.push('## What the check enforces', '', ...task.rules.map((r) => `- ${r}`), '')
   const terms = termsFor(ctx, task.cards)
   if (terms.length) L.push('## Terms of use', '', ...terms.flatMap((t) => [`**${t.id}:** ${t.text}`, '']))

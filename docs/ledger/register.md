@@ -182,6 +182,12 @@ Asked three questions the special left open, the owner answered in the project's
 | "yes, but rather than a hard stop we should probably deprioritize": the special counts as a rest for the eight accounts whose puppets spoke in `002-2026-w47` | this file | They are not barred from the next episode. Prefer other people where the material is equally strong, and answer any one of the eight who is cast, as for an on-too-often warning (A14) |
 | "thats fine. if we struggle to find good content im open to expanding it": the next window starts at the special's air date, 28 November 2026 | this file | The scraper's default stands. If the window is thin, the project manager may start it earlier, back to the end of `002-2026-w47`'s window, and says so in the run's plan |
 
+## The owner's ruling of 10 December 2026, on episode 4's window
+
+| ruling | where it is written | what it means at a gate |
+|---|---|---|
+| "for episode four i we can pull stories / threads from since episode two until now. the most important thing for the stories we choose is not coverage of the most popular topics but showcasing whats happening in the community, celebrating its creations, weaving some coherent meta-stories/themes" | `docs/plans/episode-4/`, and the episode's `production/owner-direction.md` | Episode 4's window starts on 20 November 2026, the day after `002-2026-w47`'s window, in place of the 6 December ruling's 28 November. The direction reaches researchers, reviewers and writers through their briefs. It decides nothing at a gate: the repetition gate still blocks any repeat of the posts of 20 November that episode used |
+
 ## Experiments and what they tested
 
 | episode | experiment | rule tested | result |
